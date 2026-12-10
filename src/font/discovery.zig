@@ -963,6 +963,8 @@ pub const CoreText = struct {
 /// noticeably slower because every candidate has to be opened to
 /// probe its CMap.
 pub const Windows = struct {
+    const freetype = @import("freetype");
+
     lib: Library,
 
     pub fn init(lib: Library) Windows {
@@ -1204,9 +1206,46 @@ pub const Windows = struct {
         if (ft_family) |f| {
             if (std.ascii.eqlIgnoreCase(std.mem.span(f), family)) return true;
         }
-        var buf: [256]u8 = undefined;
-        const sfnt = face.name(&buf) catch "";
-        return sfnt.len > 0 and std.ascii.eqlIgnoreCase(sfnt, family);
+
+        // FreeType keeps one family name, and a font can carry several:
+        // JetBrainsMono Nerd Font Mono names its typographic family
+        // "JetBrainsMono Nerd Font Mono" for en-US and "JetBrainsMono NFM"
+        // for en-GB, and FreeType keeps the last English one. Any family
+        // name the font gives, in any record, is a name it answers to,
+        // as it is for fontconfig and DirectWrite.
+        const count = face.face.getSfntNameCount();
+        for (0..count) |i| {
+            const entry = face.face.getSfntName(i) catch continue;
+            const is_family_name =
+                entry.name_id == freetype.c.TT_NAME_ID_FONT_FAMILY or
+                entry.name_id == freetype.c.TT_NAME_ID_TYPOGRAPHIC_FAMILY;
+            if (!is_family_name) continue;
+
+            // Three UTF-8 bytes per UTF-16 unit at most.
+            var buf: [768]u8 = undefined;
+            const name = sfntNameUtf8(entry, &buf) orelse continue;
+            if (std.ascii.eqlIgnoreCase(name, family)) return true;
+        }
+        return false;
+    }
+
+    /// A name record's string as UTF-8, or null when it cannot be read.
+    /// Microsoft Unicode records are UTF-16BE; Apple records are taken
+    /// as they are, since family names in them are ASCII in practice.
+    fn sfntNameUtf8(entry: freetype.c.FT_SfntName, buf: []u8) ?[]const u8 {
+        const raw = entry.string[0..entry.string_len];
+        const is_utf16 =
+            entry.platform_id == freetype.c.TT_PLATFORM_MICROSOFT and
+            entry.encoding_id == freetype.c.TT_MS_ID_UNICODE_CS;
+        if (!is_utf16) return raw;
+
+        if (raw.len % 2 != 0) return null;
+        var units: [256]u16 = undefined;
+        const count = raw.len / 2;
+        if (count > units.len) return null;
+        for (0..count) |i| units[i] = std.mem.readInt(u16, raw[i * 2 ..][0..2], .big);
+        const len = std.unicode.utf16LeToUtf8(buf, units[0..count]) catch return null;
+        return buf[0..len];
     }
 };
 
