@@ -28,7 +28,7 @@ const cso_bg_image_ps = @embedFile("../shaders/hlsl/compiled/bg_image_ps.cso");
 
 // GPU data types (must match HLSL constant buffer layouts)
 pub const Uniforms = extern struct {
-    projection_matrix: math.Mat align(16),
+    projection_matrix: [4][4]f32 align(16),
     screen_size: [2]f32 align(8),
     cell_size: [2]f32 align(8),
     grid_size: [2]u16 align(4),
@@ -129,6 +129,14 @@ pub const Shaders = struct {
         bg_image: Pipeline,
     };
 
+    /// Placeholder until the renderer thread initializes the real set.
+    /// It is already defunct, so deinit on it is a no-op.
+    pub const uninit: Shaders = .{
+        .pipelines = undefined,
+        .post_pipelines = &.{},
+        .defunct = true,
+    };
+
     pub fn init(
         alloc: Allocator,
         custom_shaders: []const [:0]const u8,
@@ -196,6 +204,7 @@ pub const Shaders = struct {
 
     pub fn deinit(self: *Shaders, alloc: Allocator) void {
         _ = alloc;
+        if (self.defunct) return;
         self.pipelines.bg_color.deinit();
         self.pipelines.cell_bg.deinit();
         self.pipelines.cell_text.deinit();
@@ -316,8 +325,8 @@ test "BgImage.Info packed bit layout" {
     const byte: u8 = @bitCast(info);
     // position(4bits) = mc(4), fit(2bits) = cover(1), repeat(1bit) = 0
     // Bit layout: _padding(1) | repeat(1) | fit(2) | position(4)
-    try testing.expectEqual(@as(u4, 4), @intFromEnum(BgImage.Info.Position.mc));
-    try testing.expectEqual(@as(u2, 1), @intFromEnum(BgImage.Info.Fit.cover));
+    try testing.expectEqual(@as(u4, 4), @backingInt(BgImage.Info.Position.mc));
+    try testing.expectEqual(@as(u2, 1), @backingInt(BgImage.Info.Fit.cover));
     // byte = 0b0_0_01_0100 = 0x14
     try testing.expectEqual(@as(u8, 0x14), byte);
 }

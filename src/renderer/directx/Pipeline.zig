@@ -37,7 +37,7 @@ const SourceEntry = struct {
     ps_len: u32 = 0,
 };
 
-var sources: [MAX_SOURCES]SourceEntry = [_]SourceEntry{.{}} ** MAX_SOURCES;
+var sources: [MAX_SOURCES]SourceEntry = @splat(.{});
 var next_id: u8 = 1;
 
 // --- Per-device handle cache ---
@@ -62,9 +62,7 @@ const DeviceHandle = struct {
 
 var pipeline_mutex: std.Io.Mutex = .init;
 
-var device_handles: [MAX_SOURCES][MAX_DEVICES]DeviceHandle = [_][MAX_DEVICES]DeviceHandle{
-    [_]DeviceHandle{.{}} ** MAX_DEVICES,
-} ** MAX_SOURCES;
+var device_handles: [MAX_SOURCES][MAX_DEVICES]DeviceHandle = @splat(@splat(.{}));
 
 // --- Compiled shader blob cache (device-independent) ---
 // D3DCompile output is the same regardless of device, so we cache it
@@ -77,7 +75,7 @@ const BlobCache = struct {
     ps_size: u32 = 0,
 };
 
-var blob_cache: [MAX_SOURCES]BlobCache = [_]BlobCache{.{}} ** MAX_SOURCES;
+var blob_cache: [MAX_SOURCES]BlobCache = @splat(.{});
 
 /// Seed the blob cache with precompiled CSO data.
 /// This must be called after storeSource so self.id is set.

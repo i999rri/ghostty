@@ -14,6 +14,7 @@ const windows = @import("../os/windows.zig");
 const Renderer = rendererpkg.GenericRenderer(DirectX);
 
 pub const GraphicsAPI = DirectX;
+pub const Device = @import("directx/Device.zig");
 pub const Target = @import("directx/Target.zig");
 pub const Frame = @import("directx/Frame.zig");
 pub const RenderPass = @import("directx/RenderPass.zig");
@@ -141,7 +142,12 @@ const Presentation = struct {
     frame_drawn: bool = false,
 };
 
-pub fn init(alloc: Allocator, opts: rendererpkg.Options) !DirectX {
+pub fn init(
+    alloc: Allocator,
+    device: *const Device,
+    opts: rendererpkg.Options,
+) !DirectX {
+    _ = device;
     log.info("initializing DirectX 11 renderer", .{});
     const presentation = try alloc.create(Presentation);
     presentation.* = .{};
@@ -182,16 +188,6 @@ pub fn deinit(self: *DirectX) void {
     self.* = undefined;
 }
 
-pub fn surfaceInit(surface: *apprt.Surface) !void {
-    _ = surface;
-    // Device creation and initial window size are handled in threadEnter.
-}
-
-pub fn finalizeSurfaceInit(self: *const DirectX, surface: *apprt.Surface) !void {
-    _ = self;
-    _ = surface;
-}
-
 pub fn threadEnter(self: *const DirectX, surface: *apprt.Surface) !void {
     if (comptime builtin.os.tag != .windows) return;
 
@@ -212,7 +208,7 @@ pub fn threadEnter(self: *const DirectX, surface: *apprt.Surface) !void {
 
     const hwnd: ?*anyopaque = @ptrCast(surface.platform.windows.hwnd);
     if (hwnd == null) {
-        log.err("HWND not set on surface — surfaceInit was not called", .{});
+        log.err("HWND not set on surface", .{});
         return error.HWNDNotSet;
     }
 
@@ -329,8 +325,7 @@ pub fn drawFrameEnd(self: *DirectX) void {
     // (Frame.complete -> present sets the flag). On the skip paths the
     // backbuffer holds only drawFrameStart's opaque-black clear;
     // presenting it would flash. Flip-model DWM keeps showing the last
-    // presented frame, so skipping is correct (presentLastTarget is a
-    // no-op by design).
+    // presented frame, so skipping is correct.
     if (!self.presentation.frame_drawn) return;
     self.presentation.frame_drawn = false;
 
@@ -407,10 +402,6 @@ pub fn beginFrame(self: *DirectX, renderer: *Renderer, target: *Target) !Frame {
 pub fn present(self: *DirectX, target: Target) !void {
     self.last_target = target;
     self.presentation.frame_drawn = true;
-}
-
-pub fn presentLastTarget(self: *DirectX) !void {
-    _ = self;
 }
 
 pub fn initAtlasTexture(self: *const DirectX, atlas: anytype) !Texture {

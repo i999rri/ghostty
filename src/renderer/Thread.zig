@@ -13,7 +13,6 @@ const apprt = @import("../apprt.zig");
 const configpkg = @import("../config.zig");
 const terminalpkg = @import("../terminal/main.zig");
 const BlockingQueue = @import("../datastruct/main.zig").BlockingQueue;
-const App = @import("../App.zig");
 
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.renderer_thread);
@@ -94,9 +93,6 @@ state: *rendererpkg.State,
 /// this is a blocking queue so if it is full you will get errors (or block).
 mailbox: *Mailbox,
 
-/// Mailbox to send messages to the app thread
-app_mailbox: App.Mailbox,
-
 /// Configuration we need derived from the main config.
 config: DerivedConfig,
 
@@ -152,7 +148,6 @@ pub fn init(
     surface: *apprt.Surface,
     renderer_impl: *rendererpkg.Renderer,
     state: *rendererpkg.State,
-    app_mailbox: App.Mailbox,
 ) !Thread {
     // Create our event loop.
     var loop = try xev.Loop.init(.{});
@@ -195,7 +190,6 @@ pub fn init(
         .renderer = renderer_impl,
         .state = state,
         .mailbox = mailbox,
-        .app_mailbox = app_mailbox,
     };
 
     // Only enable compression if we have it enabled... save some
@@ -238,7 +232,7 @@ fn threadMain_(self: *Thread) !void {
     // Right now, on Darwin, `std.Thread.setName` can only name the current
     // thread, and we have no way to get the current thread from within it,
     // so instead we use this code to name the thread instead.
-    if (builtin.os.tag.isDarwin()) {
+    if (builtin.target.os.tag.isDarwin()) {
         internal_os.macos.pthread_setname_np(&"renderer".*);
     }
 
@@ -416,11 +410,11 @@ fn drainMailbox(self: *Thread) !bool {
     //
     // This is effectively an @autoreleasepool{} block, which we need in
     // order to ensure that autoreleased objects are properly released.
-    const pool = if (builtin.os.tag.isDarwin())
+    const pool = if (builtin.target.os.tag.isDarwin())
         @import("objc").AutoreleasePool.init()
     else
         void;
-    defer if (builtin.os.tag.isDarwin()) pool.deinit();
+    defer if (builtin.target.os.tag.isDarwin()) pool.deinit();
 
     var drained = false;
     while (self.mailbox.pop(global.io())) |message| {
@@ -534,6 +528,8 @@ fn drainMailbox(self: *Thread) !bool {
                 grid.set.deref(grid.old_key);
             },
 
+            .presentation_health => |v| self.renderer.setPresentationHealth(v),
+
             .resize => |v| self.renderer.setScreenSize(v),
 
             .change_config => |config| {
@@ -604,15 +600,8 @@ fn drawFrame(self: *Thread, now: bool) void {
     // when we're forced to via `now`.
     if (!now and self.renderer.hasVsync()) return;
 
-    if (apprt.must_draw_from_app_thread) {
-        _ = self.app_mailbox.push(
-            .{ .redraw_surface = self.surface },
-            .{ .instant = {} },
-        );
-    } else {
-        self.renderer.drawFrame(false) catch |err|
-            log.warn("error drawing err={}", .{err});
-    }
+    self.renderer.drawFrame(false) catch |err|
+        log.warn("error drawing err={}", .{err});
 }
 
 /// Perform one render cycle for the native render loop.
@@ -808,6 +797,17 @@ fn renderCallback(
         log.warn("render callback fired without data set", .{});
         return .disarm;
     };
+
+    // If the display is now unrealized, release GPU resources now
+    // we're on the render thread, and do not try to update and draw
+    // this frame.
+    if (!t.renderer.display_realized) {
+        t.renderer.draw_mutex.lockUncancelable(global.io());
+        defer t.renderer.draw_mutex.unlock(global.io());
+
+        t.renderer.releaseGpuResources();
+        return .disarm;
+    }
 
     // If we're not visible there's no point spending CPU rebuilding cells —
     // we'll catch up when the .visible mailbox message flips us back on.

@@ -71,7 +71,7 @@ pub fn init(opts: InitOpts) !void {
             // embedder can hand over through char**. Read it from the
             // PEB instead, the same source std uses for a Windows main;
             // the argv parameters are ignored there.
-            .c => |c| .{ .vector = if (builtin.os.tag == .windows)
+            .c => |c| .{ .vector = if (builtin.target.os.tag == .windows)
                 std.os.windows.peb().ProcessParameters.CommandLine.slice()
             else
                 c.argv[0..c.argc] },
@@ -91,7 +91,7 @@ pub fn init(opts: InitOpts) !void {
         // can get easy memory leak detection in debug modes.
         if (builtin.link_libc) {
             if (switch (builtin.mode) {
-                .ReleaseSafe, .ReleaseFast => true,
+                .safe, .fast => true,
 
                 // We also use it if we can detect we're running under
                 // Valgrind since Valgrind only instruments the C allocator
@@ -99,7 +99,7 @@ pub fn init(opts: InitOpts) !void {
             }) break :gpa null;
         }
 
-        break :gpa .init;
+        break :gpa .init(std.heap.page_allocator, .{});
     };
 
     self.alloc = if (self.gpa) |*value|
@@ -304,7 +304,7 @@ pub fn environMap() !std.process.Environ.Map {
 /// `unsetenv` - as a rule, beyond initialization, favor
 /// `std.process.Environ.Map` whenever possible.
 pub fn syncEnviron() void {
-    switch (builtin.os.tag) {
+    switch (builtin.target.os.tag) {
         .windows => {},
         else => {
             assert(builtin.link_libc);
@@ -374,7 +374,7 @@ pub fn action() ?cli.ghostty.Action {
 /// be one of these at any given moment. This is extracted into a dedicated
 /// struct because it is reused by main and the static C lib.
 pub const GlobalState = struct {
-    const GPA = std.heap.DebugAllocator(.{});
+    const GPA = std.heap.SafeAllocator;
 
     io_impl: std.Io.Threaded,
     gpa: ?GPA,
@@ -397,7 +397,7 @@ pub const GlobalState = struct {
         stderr: bool = build_config.app_runtime != .none,
         /// Whether to log to macOS's unified logging. Enabled by default
         /// on macOS.
-        macos: bool = builtin.os.tag.isDarwin(),
+        macos: bool = builtin.target.os.tag.isDarwin(),
     };
 
     /// Asserts that `self.io_impl` has been initialized.
@@ -407,7 +407,7 @@ pub const GlobalState = struct {
 
     fn initSignals() void {
         // Only posix systems.
-        if (comptime builtin.os.tag == .windows) return;
+        if (comptime builtin.target.os.tag == .windows) return;
 
         const p = std.posix;
 

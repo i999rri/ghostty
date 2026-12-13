@@ -58,7 +58,7 @@ pub fn main(minimal: std.process.Init.Minimal) !MainReturn {
     defer global.deinit();
     const alloc = global.alloc();
 
-    if (comptime builtin.mode == .Debug) {
+    if (comptime builtin.mode == .debug) {
         std.log.warn("This is a debug build. Performance will be very poor.", .{});
         std.log.warn("You should only use a debug build for developing Ghostty.", .{});
         std.log.warn("Otherwise, please rebuild in a release mode.", .{});
@@ -150,7 +150,7 @@ fn logFn(
 
     stderr: {
         // don't log debug messages to stderr unless we are a debug build
-        if (comptime builtin.mode != .Debug and level == .debug) break :stderr;
+        if (comptime builtin.mode != .debug and level == .debug) break :stderr;
 
         // skip if we are not logging to stderr
         if (!global.logging().stderr) break :stderr;
@@ -180,10 +180,11 @@ fn logFn(
         const prefix = if (scope == .default) ": " else "(" ++ @tagName(scope) ++ "): ";
         const level_txt = comptime level.asText();
         var buf: [1024]u8 = undefined;
-        const formatted = std.fmt.bufPrintZ(
+        const formatted = std.mem.printSentinel(
             &buf,
             level_txt ++ prefix ++ format ++ "\n",
             args,
+            0,
         ) catch break :windows;
         W.OutputDebugStringA(formatted.ptr);
     }
@@ -228,7 +229,7 @@ pub const std_options: std.Options = .{
     // calculate and we want to make sure they're optimized out in
     // builds.
     .log_level = switch (builtin.mode) {
-        .Debug => .debug,
+        .debug => .debug,
         else => .info,
     },
 
@@ -281,6 +282,7 @@ test {
 
     // Extra
     _ = @import("extra/bash.zig");
+    _ = @import("extra/completion.zig");
     _ = @import("extra/fish.zig");
     _ = @import("extra/sublime.zig");
     _ = @import("extra/vim.zig");

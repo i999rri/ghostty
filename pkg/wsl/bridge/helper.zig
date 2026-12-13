@@ -103,7 +103,7 @@ const Pty = struct {
             fatal("querying pts number failed", .{});
 
         var result: Pty = .{ .master = master, .slave_path = undefined };
-        _ = std.fmt.bufPrintZ(&result.slave_path, "/dev/pts/{d}", .{pts_num}) catch
+        _ = std.mem.printSentinel(&result.slave_path, "/dev/pts/{d}", .{pts_num}, 0) catch
             unreachable;
 
         result.setSize(cols, rows, 0, 0);
@@ -187,7 +187,7 @@ fn resolveShell(alloc: std.mem.Allocator, environ: Environ) [:0]const u8 {
             _ = fields.next() orelse continue;
             const shell = fields.next() orelse continue;
             if (shell.len == 0) break :fallback;
-            return alloc.dupeZ(u8, shell) catch break :fallback;
+            return alloc.dupeSentinel(u8, shell, 0) catch break :fallback;
         }
     }
 
@@ -308,7 +308,7 @@ const Comm = struct {
         // so the longest path is 18 bytes plus the terminating NUL.
         // 64 leaves slack.
         var path_buf: [64:0]u8 = undefined;
-        const path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/comm", .{pid}) catch return null;
+        const path = std.mem.printSentinel(&path_buf, "/proc/{d}/comm", .{pid}, 0) catch return null;
 
         const rc = linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
         if (failed(rc) != null) return null;
@@ -454,11 +454,12 @@ pub fn main(init: std.process.Init.Minimal) void {
     // Closing the master hangs up the child's terminal if it is still
     // alive, so the waitpid below cannot block forever.
     _ = linux.close(pty.master);
-    var status: u32 = 0;
-    _ = linux.waitpid(child, &status, 0);
+    var raw_status: i32 = 0;
+    _ = linux.waitpid(child, &raw_status, 0);
+    const status: u32 = @bitCast(raw_status);
     if (linux.W.IFEXITED(status)) linux.exit(linux.W.EXITSTATUS(status));
     if (linux.W.IFSIGNALED(status)) {
-        const sig: u32 = @intFromEnum(linux.W.TERMSIG(status));
+        const sig: u32 = @backingInt(linux.W.TERMSIG(status));
         linux.exit(@intCast(128 + (sig & 0x7f)));
     }
     linux.exit(1);
