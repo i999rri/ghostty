@@ -1014,16 +1014,76 @@ pub const Windows = struct {
         system_path: ?[:0]const u8,
         user_path: ?[:0]const u8,
 
+        /// Every face of the requested family, best first, built on the
+        /// first call to `next` for a query by family. A family's files
+        /// sort by name, and the first is rarely the one asked for:
+        /// `-Bold.ttf` comes before `-Regular.ttf`, and `-ExtraLight.ttf`
+        /// before both. Callers take the first face, so the order has
+        /// to be the answer.
+        ranked: ?[]Ranked = null,
+        ranked_next: usize = 0,
+
         const State = enum { system, user, done };
 
+        const Ranked = struct {
+            face: DeferredFace,
+            score: Score,
+
+            fn better(_: void, lhs: Ranked, rhs: Ranked) bool {
+                return lhs.score.int() > rhs.score.int();
+            }
+        };
+
         pub fn deinit(self: *DiscoverIterator) void {
+            if (self.ranked) |ranked| {
+                for (ranked[self.ranked_next..]) |*r| r.face.deinit();
+                self.alloc.free(ranked);
+            }
             if (self.dir) |*d| d.close(global.io());
             if (self.system_path) |p| self.alloc.free(p);
             if (self.user_path) |p| self.alloc.free(p);
             self.* = undefined;
         }
 
+        /// The next face, best first for a query by family. A query by
+        /// codepoint alone takes faces in directory order instead: any
+        /// face with the glyph will do, and ranking would mean opening
+        /// every font on the system to find it.
         pub fn next(self: *DiscoverIterator) !?DeferredFace {
+            if (self.desc.family == null) return self.nextMatch();
+
+            if (self.ranked == null) self.ranked = try self.rankAll();
+            const ranked = self.ranked.?;
+            if (self.ranked_next >= ranked.len) return null;
+
+            const face = ranked[self.ranked_next].face;
+            self.ranked_next += 1;
+            return face;
+        }
+
+        /// Every matching face, ordered by `Score`. The sort is stable,
+        /// so faces that score alike stay in directory order.
+        fn rankAll(self: *DiscoverIterator) ![]Ranked {
+            var list: std.ArrayList(Ranked) = .empty;
+            errdefer {
+                for (list.items) |*r| r.face.deinit();
+                list.deinit(self.alloc);
+            }
+
+            while (try self.nextMatch()) |found| {
+                var face = found;
+                errdefer face.deinit();
+                const score: Score = .score(&self.desc, &face.win.?.peek);
+                try list.append(self.alloc, .{ .face = face, .score = score });
+            }
+
+            const ranked = try list.toOwnedSlice(self.alloc);
+            std.mem.sort(Ranked, ranked, {}, Ranked.better);
+            return ranked;
+        }
+
+        /// The next face in directory order that matches the descriptor.
+        fn nextMatch(self: *DiscoverIterator) !?DeferredFace {
             while (true) {
                 // Ensure we have a directory iterator for the current state.
                 if (self.iter == null) {
@@ -1201,6 +1261,76 @@ pub const Windows = struct {
     /// Compare a face's family against a requested family name. Checks
     /// FreeType's family_name first, then falls back to the SFNT name
     /// table entry.
+    /// How well a face of the requested family answers the descriptor,
+    /// ranked the way CoreText ranks its candidates so a family resolves
+    /// to the same face on both: an exact style name first, then
+    /// italic, then bold, then partial style names. CoreText also
+    /// weighs monospace and glyph count, which separate families, not
+    /// the faces of one.
+    const Score = packed struct {
+        const Backing = @typeInfo(@This()).@"struct".backing_integer.?;
+
+        /// Fewer characters outside the desired style words ranks
+        /// higher, as in CoreText.
+        fuzzy_style: u8 = 0,
+        bold: bool = false,
+        italic: bool = false,
+        exact_style: bool = false,
+
+        fn int(self: Score) Backing {
+            return @bitCast(self);
+        }
+
+        fn score(desc: *const Descriptor, face: *Face) Score {
+            const handle = face.face.handle;
+            const flags = handle.*.style_flags;
+            const is_bold = (flags & freetype.c.FT_STYLE_FLAG_BOLD) != 0;
+            const is_italic = (flags & freetype.c.FT_STYLE_FLAG_ITALIC) != 0;
+            const style_name: []const u8 =
+                if (handle.*.style_name) |s| std.mem.span(s) else "";
+            return fromTraits(desc, style_name, is_bold, is_italic);
+        }
+
+        /// The ranking alone, apart from the face it is read from.
+        fn fromTraits(
+            desc: *const Descriptor,
+            style_name: []const u8,
+            is_bold: bool,
+            is_italic: bool,
+        ) Score {
+            // An explicit style is the only one, and exact; it lives
+            // here so the slice outlives this call's use of it.
+            const explicit = [_][:0]const u8{desc.style orelse ""};
+            const desired: []const [:0]const u8 =
+                if (desc.style != null) &explicit else traitStyles(desc);
+
+            var fuzzy: u8 = std.math.cast(u8, style_name.len) orelse std.math.maxInt(u8);
+            for (desired) |s| {
+                if (std.ascii.indexOfIgnoreCase(style_name, s) != null) {
+                    fuzzy -|= std.math.cast(u8, s.len) orelse std.math.maxInt(u8);
+                }
+            }
+
+            return .{
+                .exact_style = std.ascii.eqlIgnoreCase(style_name, desired[0]),
+                .italic = desc.italic == is_italic,
+                .bold = desc.bold == is_bold,
+                .fuzzy_style = std.math.maxInt(u8) -| fuzzy,
+            };
+        }
+
+        /// The style names bold and italic ask for when no style is
+        /// named, the first one exact, as CoreText's are.
+        fn traitStyles(desc: *const Descriptor) []const [:0]const u8 {
+            if (desc.bold) {
+                if (desc.italic) return &.{ "bold italic", "bold", "italic", "oblique" };
+                return &.{ "bold", "upright" };
+            }
+            if (desc.italic) return &.{ "italic", "regular", "oblique" };
+            return &.{ "regular", "upright" };
+        }
+    };
+
     fn familyMatches(face: *Face, family: [:0]const u8) bool {
         const ft_family: ?[*:0]const u8 = face.face.handle.*.family_name;
         if (ft_family) |f| {
@@ -1491,4 +1621,47 @@ test "windows name records decode UTF-16BE on the Unicode and Microsoft platform
 
     // A UTF-16 record of odd length is not a name.
     try testing.expect(Windows.nameRecordUtf8(ft.TT_PLATFORM_MICROSOFT, ft.TT_MS_ID_UNICODE_CS, "\x00I\x00", &buf) == null);
+}
+
+test "windows ranks a family's faces as CoreText does" {
+    if (options.backend != .freetype_windows) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const Score = Windows.Score;
+
+    // Iosevka Nerd Font Mono's faces in the order its files sort, with
+    // the bold and italic flags FreeType reads from them.
+    const Face_ = struct { style: []const u8, bold: bool, italic: bool };
+    const faces = [_]Face_{
+        .{ .style = "Bold", .bold = true, .italic = false },
+        .{ .style = "Bold Italic", .bold = true, .italic = true },
+        .{ .style = "ExtraLight", .bold = false, .italic = false },
+        .{ .style = "Italic", .bold = false, .italic = true },
+        .{ .style = "Light", .bold = false, .italic = false },
+        .{ .style = "Regular", .bold = false, .italic = false },
+        .{ .style = "Thin", .bold = false, .italic = false },
+    };
+
+    const best = struct {
+        fn of(desc: Descriptor, list: []const Face_) []const u8 {
+            var top: usize = 0;
+            var top_score = Score.fromTraits(&desc, list[0].style, list[0].bold, list[0].italic).int();
+            for (list[1..], 1..) |f, i| {
+                const s = Score.fromTraits(&desc, f.style, f.bold, f.italic).int();
+                if (s > top_score) {
+                    top = i;
+                    top_score = s;
+                }
+            }
+            return list[top].style;
+        }
+    }.of;
+
+    try testing.expectEqualStrings("Regular", best(.{ .family = "Iosevka" }, &faces));
+    try testing.expectEqualStrings("Bold", best(.{ .family = "Iosevka", .bold = true }, &faces));
+    try testing.expectEqualStrings("Italic", best(.{ .family = "Iosevka", .italic = true }, &faces));
+    try testing.expectEqualStrings("Bold Italic", best(.{ .family = "Iosevka", .bold = true, .italic = true }, &faces));
+
+    // A named style wins over the traits.
+    try testing.expectEqualStrings("Light", best(.{ .family = "Iosevka", .style = "Light" }, &faces));
 }
