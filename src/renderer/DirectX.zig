@@ -75,6 +75,11 @@ const log = std.log.scoped(.directx);
 pub const dx = @import("d3d11-c");
 
 alloc: std.mem.Allocator,
+
+/// The app's render device. It outlives every surface (App.deinit frees
+/// it after closing them), so borrowing it here is safe.
+device: *const Device,
+
 blending: configpkg.Config.AlphaBlending,
 last_target: ?Target = null,
 
@@ -170,12 +175,12 @@ pub fn init(
     device: *const Device,
     opts: rendererpkg.Options,
 ) !DirectX {
-    _ = device;
     log.info("initializing DirectX 11 renderer", .{});
     const presentation = try alloc.create(Presentation);
     presentation.* = .{};
     return .{
         .alloc = alloc,
+        .device = device,
         .blending = opts.config.blending,
         .presentation = presentation,
     };
@@ -250,11 +255,11 @@ pub fn threadEnter(self: *const DirectX, surface: *apprt.Surface) !void {
     //  3. hwnd only: ghostty creates its own DComp visual (standalone mode).
     const used_composition_surface = platform.composition_surface_handle != null;
     const dev = if (used_composition_surface)
-        dx.dx_create_for_composition_surface(platform.composition_surface_handle, w, h)
+        dx.dx_create_for_composition_surface(platform.composition_surface_handle, self.device.adapterPtr(), w, h)
     else if (platform.d3d_device != null and platform.swap_chain != null)
         dx.dx_create_from_swap_chain(platform.d3d_device, platform.swap_chain, w, h)
     else
-        dx.dx_create(hwnd, w, h);
+        dx.dx_create(hwnd, self.device.adapterPtr(), w, h);
     if (dev == null) return;
     self.presentation.device = dev;
 

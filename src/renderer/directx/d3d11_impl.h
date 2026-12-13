@@ -10,8 +10,26 @@ extern "C" {
 
 typedef struct DxDevice DxDevice;
 
-// Device creation
-DxDevice* dx_create(void* hwnd, uint32_t width, uint32_t height);
+// The adapter the app renders on. It is named by LUID rather than held
+// as an IDXGIAdapter so that each render thread can open it again from
+// its own DXGI factory.
+typedef struct DxAdapter {
+    uint32_t luid_low;
+    int32_t luid_high;
+    uint32_t vendor_id;
+    uint32_t device_id;
+    uint64_t dedicated_video_memory;
+    char description[256]; // UTF-8, NUL-terminated
+} DxAdapter;
+
+// Describe the adapter D3D11 uses by default, the first one DXGI
+// enumerates. Returns false when DXGI reports no adapter.
+bool dx_query_default_adapter(DxAdapter* out);
+
+// Device creation. `adapter` picks the adapter to create the device on;
+// NULL, or an adapter that is gone (driver update, unplugged eGPU),
+// falls back to the default adapter.
+DxDevice* dx_create(void* hwnd, const DxAdapter* adapter, uint32_t width, uint32_t height);
 // Create device from externally-owned swap chain (for SwapChainPanel).
 // The device/swap_chain are borrowed — caller retains ownership.
 DxDevice* dx_create_from_swap_chain(void* d3d_device, void* swap_chain, uint32_t width, uint32_t height);
@@ -22,7 +40,8 @@ DxDevice* dx_create_from_swap_chain(void* d3d_device, void* swap_chain, uint32_t
 // The caller must have already bound the handle to a SwapChainPanel via
 // ISwapChainPanelNative2::SetSwapChainHandle on the UI thread.
 // Surface handle ownership: the caller still owns it; we don't CloseHandle.
-DxDevice* dx_create_for_composition_surface(void* surface_handle, uint32_t width, uint32_t height);
+DxDevice* dx_create_for_composition_surface(void* surface_handle, const DxAdapter* adapter,
+                                            uint32_t width, uint32_t height);
 // Destroy the device, its swap chain and every pipeline cached on it.
 // Call it on the render thread that created the device, after the
 // renderer has released its buffers and textures.

@@ -6,10 +6,12 @@
 #define INITGUID
 #include <windows.h>
 #include <stdio.h>
+#include <string.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
 #include <dxgi1_3.h>
+#include <dxgi1_4.h>
 // dcomp.h is C++-only; declare the minimal DirectComposition interfaces in C.
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -165,7 +167,57 @@ static HRESULT dx_create_device(IDXGIAdapter* adapter, D3D_DRIVER_TYPE driver_ty
     return hr;
 }
 
-DxDevice* dx_create(void* hwnd, uint32_t width, uint32_t height) {
+bool dx_query_default_adapter(DxAdapter* out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+
+    IDXGIFactory1* factory = NULL;
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void**)&factory)) || !factory) return false;
+    IDXGIAdapter1* adapter = NULL;
+    HRESULT hr = IDXGIFactory1_EnumAdapters1(factory, 0, &adapter);
+    IDXGIFactory1_Release(factory);
+    if (FAILED(hr) || !adapter) return false;
+
+    DXGI_ADAPTER_DESC1 desc;
+    hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
+    IDXGIAdapter1_Release(adapter);
+    if (FAILED(hr)) return false;
+
+    out->luid_low = desc.AdapterLuid.LowPart;
+    out->luid_high = desc.AdapterLuid.HighPart;
+    out->vendor_id = desc.VendorId;
+    out->device_id = desc.DeviceId;
+    out->dedicated_video_memory = desc.DedicatedVideoMemory;
+    WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, out->description,
+                        (int)sizeof(out->description), NULL, NULL);
+    out->description[sizeof(out->description) - 1] = '\0';
+    return true;
+}
+
+// Open the adapter `want` names from `factory`. Falls back to the
+// default adapter when `want` is NULL or the adapter is gone, so a
+// changed GPU setup still gets a device. Returns NULL only when DXGI
+// has no adapter at all.
+static IDXGIAdapter* dx_open_adapter(IDXGIFactory2* factory, const DxAdapter* want) {
+    IDXGIAdapter* adapter = NULL;
+    if (want) {
+        IDXGIFactory4* factory4 = NULL;
+        if (SUCCEEDED(IDXGIFactory2_QueryInterface(factory, &IID_IDXGIFactory4, (void**)&factory4)) && factory4) {
+            LUID luid = { want->luid_low, want->luid_high };
+            if (FAILED(IDXGIFactory4_EnumAdapterByLuid(factory4, luid, &IID_IDXGIAdapter, (void**)&adapter))) {
+                adapter = NULL;
+            }
+            IDXGIFactory4_Release(factory4);
+        }
+        if (!adapter) {
+            OutputDebugStringA("D3D11: chosen adapter not found, using the default adapter\n");
+        }
+    }
+    if (!adapter) IDXGIFactory2_EnumAdapters(factory, 0, &adapter);
+    return adapter;
+}
+
+DxDevice* dx_create(void* hwnd, const DxAdapter* want_adapter, uint32_t width, uint32_t height) {
     DxDevice* dev = (DxDevice*)calloc(1, sizeof(DxDevice));
     if (!dev) return NULL;
     dev->hwnd = (HWND)hwnd;
@@ -176,7 +228,19 @@ DxDevice* dx_create(void* hwnd, uint32_t width, uint32_t height) {
 #endif
 
     // Create device first (without swap chain)
-    HRESULT hr = dx_create_device(NULL, D3D_DRIVER_TYPE_HARDWARE, flags, dev);
+    HRESULT hr;
+    {
+        IDXGIFactory2* pick_factory = NULL;
+        IDXGIAdapter* pick_adapter = NULL;
+        if (SUCCEEDED(CreateDXGIFactory2(0, &IID_IDXGIFactory2, (void**)&pick_factory)) && pick_factory) {
+            pick_adapter = dx_open_adapter(pick_factory, want_adapter);
+        }
+        hr = dx_create_device(pick_adapter,
+                              pick_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+                              flags, dev);
+        if (pick_adapter) IDXGIAdapter_Release(pick_adapter);
+        if (pick_factory) IDXGIFactory2_Release(pick_factory);
+    }
 
     if (FAILED(hr)) {
         OutputDebugStringA("D3D11: CreateDevice FAILED\n");
@@ -436,14 +500,15 @@ DxDevice* dx_create_from_swap_chain(void* d3d_device, void* swap_chain_ptr, uint
 // inside the renderer thread, paired with a swap chain bound to a DComp
 // surface handle. The surface handle was created by the host C++ code and
 // already attached to the SwapChainPanel via SetSwapChainHandle.
-DxDevice* dx_create_for_composition_surface(void* surface_handle_ptr, uint32_t width, uint32_t height) {
+DxDevice* dx_create_for_composition_surface(void* surface_handle_ptr, const DxAdapter* want_adapter,
+                                            uint32_t width, uint32_t height) {
     if (!surface_handle_ptr) return NULL;
     HANDLE surface_handle = (HANDLE)surface_handle_ptr;
 
     DxDevice* dev = (DxDevice*)calloc(1, sizeof(DxDevice));
     if (!dev) return NULL;
 
-    // Pick the default adapter via DXGI factory.
+    // Open the app's adapter via a DXGI factory.
     IDXGIFactory2* factory = NULL;
     HRESULT hr = CreateDXGIFactory2(0, &IID_IDXGIFactory2, (void**)&factory);
     if (FAILED(hr) || !factory) {
@@ -451,8 +516,7 @@ DxDevice* dx_create_for_composition_surface(void* surface_handle_ptr, uint32_t w
         free(dev);
         return NULL;
     }
-    IDXGIAdapter* adapter = NULL;
-    IDXGIFactory2_EnumAdapters(factory, 0, &adapter);
+    IDXGIAdapter* adapter = dx_open_adapter(factory, want_adapter);
 
     // BGRA_SUPPORT is required so the swap chain can present BGRA8 to the
     // composition surface. SINGLETHREADED matches Windows Terminal AtlasEngine.
