@@ -129,6 +129,14 @@ pub const Shaders = struct {
         bg_image: Pipeline,
     };
 
+    /// Placeholder until the renderer thread initializes the real set.
+    /// It is already defunct, so deinit on it is a no-op.
+    pub const uninit: Shaders = .{
+        .pipelines = undefined,
+        .post_pipelines = &.{},
+        .defunct = true,
+    };
+
     pub fn init(
         alloc: Allocator,
         custom_shaders: []const [:0]const u8,
@@ -196,6 +204,7 @@ pub const Shaders = struct {
 
     pub fn deinit(self: *Shaders, alloc: Allocator) void {
         _ = alloc;
+        if (self.defunct) return;
         self.pipelines.bg_color.deinit();
         self.pipelines.cell_bg.deinit();
         self.pipelines.cell_text.deinit();
