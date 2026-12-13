@@ -688,7 +688,7 @@ void dx_destroy(DxDevice* dev) {
     uintptr_t dev_id = (uintptr_t)dev;
     LARGE_INTEGER t_start;
     QueryPerformanceCounter(&t_start);
-    double t_swap_chain = 0, t_drain = 0;
+    double t_swap_chain = 0;
 
     // Step 1: unbind the backbuffer's RTV from the context. Without this,
     // the context retains a reference to the backbuffer and Release on the
@@ -712,28 +712,19 @@ void dx_destroy(DxDevice* dev) {
     // Step 3: ClearState + Flush AFTER releasing the swap chain to force
     // D3D11's deferred destruction queue to actually run. Without this,
     // the next CreateSwapChainForCompositionSurfaceHandle on a sibling
-    // composition surface fails with DXGI ERROR #297. Then GPU sync via
-    // a query event so any in-flight work fully drains.
-    if (dev->context && dev->device) {
+    // composition surface fails with DXGI ERROR #297.
+    //
+    // We do not wait for the GPU to go idle. Releasing the device below
+    // already tears down everything it owns, and the driver keeps any
+    // resource the GPU still uses alive until it is done. The wait used
+    // to poll with Sleep(1), which rounds up to the 15.6 ms timer tick,
+    // and it ran inside the render thread join that the host's
+    // ghostty_surface_free blocks on.
+    if (dev->context) {
         ID3D11DeviceContext_ClearState(dev->context);
         ID3D11DeviceContext_Flush(dev->context);
-
-        ID3D11Query* query = NULL;
-        D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0 };
-        if (SUCCEEDED(ID3D11Device_CreateQuery(dev->device, &qd, &query)) && query) {
-            ID3D11DeviceContext_End(dev->context, (ID3D11Asynchronous*)query);
-            BOOL done = FALSE;
-            for (int i = 0; i < 1000 && !done; i++) {
-                if (ID3D11DeviceContext_GetData(dev->context, (ID3D11Asynchronous*)query,
-                                                 &done, sizeof(done), 0) == S_OK && done) {
-                    break;
-                }
-                Sleep(1);
-            }
-            ID3D11Query_Release(query);
-        }
     }
-    t_drain = dx_ms_since(t_start);
+    double t_flush = dx_ms_since(t_start);
 
     // Step 4: release the rest. The pipelines were unbound by the
     // ClearState above.
@@ -755,8 +746,8 @@ void dx_destroy(DxDevice* dev) {
     {
         double t_total = dx_ms_since(t_start);
         char b[200];
-        sprintf(b, "D3D11: device destroyed this=%p total=%.1fms swap_chain=%.1fms drain=%.1fms release=%.1fms\n",
-                (void*)dev_id, t_total, t_swap_chain, t_drain - t_swap_chain, t_total - t_drain);
+        sprintf(b, "D3D11: device destroyed this=%p total=%.1fms swap_chain=%.1fms flush=%.1fms release=%.1fms\n",
+                (void*)dev_id, t_total, t_swap_chain, t_flush - t_swap_chain, t_total - t_flush);
         OutputDebugStringA(b);
     }
 }
