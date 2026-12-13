@@ -177,7 +177,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
 
         // Update our zoom state
         if let window = window as? TerminalWindow {
-            window.surfaceIsZoomed = to.zoomed != nil
+            window.surfaceIsZoomed = to.isZoomed
         }
 
         // If our surface tree is now nil then we close our window.
@@ -563,6 +563,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         if notification.object == nil {
             // Update our derived config
             self.derivedConfig = DerivedConfig(config)
+            syncRestoration(config)
 
             // If we have no surfaces in our window (is that possible?) then we update
             // our window appearance based on the root config. If we have surfaces, we
@@ -576,6 +577,15 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         /// Surface-level config will be updated in
         /// ``Ghostty/Ghostty/SurfaceView/derivedConfig`` then
         /// ``TerminalController/focusedSurfaceDidChange(to:)``
+    }
+
+    /// Updates the loaded window's restoration policy from the app configuration.
+    private func syncRestoration(_ config: Ghostty.Config) {
+        guard isWindowLoaded, let window else { return }
+        // Setting all three of these is required for restoration to work.
+        window.isRestorable = restorable && config.windowSaveState != "never"
+        window.restorationClass = TerminalWindowRestoration.self
+        window.identifier = .init(String(describing: TerminalWindowRestoration.self))
     }
 
     /// Update the accessory view of each tab according to the keyboard
@@ -644,7 +654,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         guard let window = window as? TerminalWindow else { return }
 
         // Sync our zoom state for splits
-        window.surfaceIsZoomed = surfaceTree.zoomed != nil
+        window.surfaceIsZoomed = surfaceTree.isZoomed
 
         // Set the font for the window and tab titles.
         if let titleFontName = surfaceConfig.windowTitleFontFamily {
@@ -741,7 +751,26 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             }
         }
 
+        selectTabBeforeClosing()
         window.close()
+    }
+
+    /// Honor window-close-tab-focus before this tab's window closes. By
+    /// default AppKit selects the right neighbor when the selected tab
+    /// closes; `left` selects the left neighbor instead. Only reroutes
+    /// when we're closing the currently selected tab and a left neighbor
+    /// exists.
+    private func selectTabBeforeClosing() {
+        guard ghostty.config.windowCloseTabFocus == .left,
+              let window,
+              let tabGroup = window.tabGroup,
+              tabGroup.selectedWindow == window,
+              let index = tabGroup.windows.firstIndex(of: window),
+              index > 0 else { return }
+
+        // Select the tab the same way goto_tab does so it also becomes
+        // key and its surface gets keyboard focus.
+        tabGroup.windows[index - 1].makeKeyAndOrderFront(nil)
     }
 
     private func closeOtherTabsImmediately() {
@@ -1033,6 +1062,17 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             // If we have a tab group and index, restore the tab to its original position
             if let tabGroup = undoState.tabGroup,
                let tabIndex = undoState.tabIndex {
+                // Our window starts with `tabbingMode = .preferred`, so the
+                // showWindow call above may have already let AppKit add it as
+                // a tab next to the key window. Adding a window that is already
+                // in the group again leaves `tabbedWindows` out of sync with
+                // the visual tab order (wrong goto_tab labels, inline rename
+                // editing the wrong tab), so remove it first. See newTab.
+                if let currentGroup = window.tabGroup,
+                   currentGroup.windows.count > 1 {
+                    currentGroup.removeWindow(window)
+                }
+
                 if tabIndex < tabGroup.windows.count {
                     // Find the window that is currently at that index
                     let currentWindow = tabGroup.windows[tabIndex]
@@ -1092,12 +1132,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         // use whatever the latest app-level config is.
         let config = ghostty.config
 
-        // Setting all three of these is required for restoration to work.
-        window.isRestorable = restorable
-        if restorable {
-            window.restorationClass = TerminalWindowRestoration.self
-            window.identifier = .init(String(describing: TerminalWindowRestoration.self))
-        }
+        syncRestoration(config)
 
         // If we have only a single surface (no splits) and there is a default size then
         // we should resize to that default size.
@@ -1278,6 +1313,13 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
 
         // Whenever we resize save our last position and size for the next start.
         LastWindowPosition.shared.save(window)
+
+        if let window = self.window as? TerminalWindow {
+            // Expand the title frame to new width.
+            // This is needed because when the new window size becomes bigger,
+            // window's title will be clipped again.
+            window.syncWindowTitleAppearance()
+        }
     }
 
     func windowDidBecomeMain(_ notification: Notification) {
@@ -1393,6 +1435,35 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     @IBAction func returnToDefaultSize(_ sender: Any?) {
         guard let window, let defaultSize else { return }
         defaultSize.apply(to: window)
+    }
+
+    /// Resize the window so that the given surface is the given size, keeping
+    /// any zero dimension as is. This is only done if the surface is the only
+    /// terminal in the window, since otherwise it would resize other terminals
+    /// (including other tabs, which share the window frame).
+    func resizeWindow(_ surfaceView: Ghostty.SurfaceView, to size: NSSize) -> Bool {
+        guard let window,
+              let screen = window.screen ?? NSScreen.main,
+              case .leaf(let view) = surfaceTree.root, view == surfaceView,
+              !surfaceView.inspectorVisible,
+              (window.tabGroup?.windows.count ?? 1) == 1,
+              !(fullscreenStyle?.isFullscreen ?? false) else { return false }
+
+        // Resize the window by the change in surface size so the titlebar and
+        // any other views are accounted for.
+        let dw = size.width > 0 ? size.width - surfaceView.frame.width : 0
+        let dh = size.height > 0 ? size.height - surfaceView.frame.height : 0
+
+        // Clamp to the screen first so the terminal is only resized once, and
+        // keep the top-left corner in place (the origin is the bottom-left).
+        let visible = screen.visibleFrame
+        var frame = window.frame
+        frame.size.width = min(frame.width + dw, visible.width)
+        frame.size.height = min(frame.height + dh, visible.height)
+        frame.origin.y = window.frame.maxY - frame.height
+        window.setFrame(frame, display: true)
+        window.constrainToScreen()
+        return true
     }
 
     @IBAction override func closeWindow(_ sender: Any?) {
@@ -1542,10 +1613,19 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         // Reproduction: titlebar tabs, create two tabs, "move tab left"
         if #available(macOS 26, *) {
             if window is TitlebarTabsTahoeTerminalWindow {
-                tabGroup.removeWindow(selectedWindow)
-                targetWindow.addTabbedWindowSafely(selectedWindow, ordered: action.amount < 0 ? .below : .above)
-                DispatchQueue.main.async {
-                    selectedWindow.makeKey()
+                // Move the tabs we pass over to the other side of our tab
+                // instead of moving our tab: removing the selected tab makes
+                // AppKit briefly show a neighbor.
+                if action.amount < 0 {
+                    for passed in tabbedWindows[finalIndex..<selectedIndex].reversed() {
+                        tabGroup.removeWindow(passed)
+                        selectedWindow.addTabbedWindowSafely(passed, ordered: .above)
+                    }
+                } else {
+                    for passed in tabbedWindows[(selectedIndex + 1)...finalIndex] {
+                        tabGroup.removeWindow(passed)
+                        selectedWindow.addTabbedWindowSafely(passed, ordered: .below)
+                    }
                 }
 
                 return

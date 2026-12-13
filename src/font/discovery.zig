@@ -106,8 +106,8 @@ pub const Descriptor = struct {
         // cleaned up somewhere else.
 
         var copy = self.*;
-        copy.family = if (self.family) |src| try alloc.dupeZ(u8, src) else null;
-        copy.style = if (self.style) |src| try alloc.dupeZ(u8, src) else null;
+        copy.family = if (self.family) |src| try alloc.dupeSentinel(u8, src, 0) else null;
+        copy.style = if (self.style) |src| try alloc.dupeSentinel(u8, src, 0) else null;
         copy.variations = try alloc.dupe(Variation, self.variations);
         return copy;
     }
@@ -136,12 +136,12 @@ pub const Descriptor = struct {
         ));
         if (self.bold) assert(pat.add(
             .weight,
-            .{ .integer = @intFromEnum(fontconfig.Weight.bold) },
+            .{ .integer = @backingInt(fontconfig.Weight.bold) },
             false,
         ));
         if (self.italic) assert(pat.add(
             .slant,
-            .{ .integer = @intFromEnum(fontconfig.Slant.italic) },
+            .{ .integer = @backingInt(fontconfig.Slant.italic) },
             false,
         ));
 
@@ -150,7 +150,7 @@ pub const Descriptor = struct {
         // exclude non-monospace but helps prefer it.
         assert(pat.add(
             .spacing,
-            .{ .integer = @intFromEnum(fontconfig.Spacing.mono) },
+            .{ .integer = @backingInt(fontconfig.Spacing.mono) },
             false,
         ));
 
@@ -248,11 +248,15 @@ pub const Descriptor = struct {
 pub const Fontconfig = struct {
     fc_config: *fontconfig.Config,
 
-    pub fn init(lib: Library) Fontconfig {
+    pub fn init(lib: Library) fontconfig.Error!Fontconfig {
         _ = lib;
-        // safe to call multiple times and concurrently
-        _ = fontconfig.init();
-        return .{ .fc_config = fontconfig.initLoadConfigAndFonts() };
+        // Use the default configuration rather than loading one of our
+        // own. Loading a configuration means parsing every config file
+        // and reading every font cache (or, without caches, scanning every
+        // font), and the default one is loaded anyway when anything else
+        // in the process, such as GTK's text rendering through Pango,
+        // uses fontconfig.
+        return .{ .fc_config = try fontconfig.referenceCurrentConfig() };
     }
 
     pub fn deinit(self: *Fontconfig) void {
@@ -313,25 +317,52 @@ pub const Fontconfig = struct {
             self.* = undefined;
         }
 
+        /// True if the pattern names something `DeferredFace` can load:
+        /// a file and an index within it.
+        fn loadable(pat: *fontconfig.Pattern) bool {
+            const file = pat.get(.file, 0) catch return false;
+            if (file != .string) return false;
+            const index = pat.get(.index, 0) catch return false;
+            return index == .integer;
+        }
+
         pub fn next(self: *DiscoverIterator) fontconfig.Error!?DeferredFace {
-            if (self.i >= self.fonts.len) return null;
+            const font_pattern = while (self.i < self.fonts.len) {
+                // Get the copied pattern from our fontset that has the
+                // attributes configured for rendering.
+                const font_pattern = try self.config.fontRenderPrepare(
+                    self.pattern,
+                    self.fonts[self.i],
+                );
 
-            // Get the copied pattern from our fontset that has the
-            // attributes configured for rendering.
-            const font_pattern = try self.config.fontRenderPrepare(
-                self.pattern,
-                self.fonts[self.i],
-            );
+                // Increment whether we return this font or skip it.
+                self.i += 1;
+
+                // A font we cannot open is no use to us however well it
+                // matches. Fontconfig has been seen to return entries
+                // from a user's cache that carry a charset and a lang
+                // but no file, family or index; accepting one wins the
+                // codepoint for a face that can never load, so skip it
+                // and let the next candidate have it.
+                if (loadable(font_pattern)) break font_pattern;
+
+                log.warn(
+                    "skipping fontconfig match with no file or index",
+                    .{},
+                );
+                font_pattern.destroy();
+            } else return null;
             errdefer font_pattern.destroy();
-
-            // Increment after we return
-            defer self.i += 1;
 
             return DeferredFace{
                 .fc = .{
                     .pattern = font_pattern,
                     .charset = (try font_pattern.get(.charset, 0)).char_set,
-                    .langset = (try font_pattern.get(.lang, 0)).lang_set,
+                    // NOTE: In vast majority of situations this contains a
+                    // `*const LangSet`, but Fontconfig falls back to a simple string
+                    // ("en") if the pattern fails to match any language. Bad bad bad
+                    // bad API design. But we must handle it gracefully here.
+                    .langset = try font_pattern.get(.lang, 0),
                     .variations = self.variations,
                 },
             };
@@ -340,7 +371,9 @@ pub const Fontconfig = struct {
 };
 
 pub const CoreText = struct {
-    pub fn init(lib: Library) CoreText {
+    /// Never fails, but returns an error union to match the other
+    /// discovery backends, whose init can.
+    pub fn init(lib: Library) error{}!CoreText {
         _ = lib;
         // Required for the "interface" but does nothing for CoreText.
         return .{};
@@ -885,7 +918,7 @@ pub const CoreText = struct {
             const fuzzy_type = @TypeOf(self.fuzzy_style);
             self.fuzzy_style = @intCast(style_str.len);
             for (desired_styles) |s| {
-                if (std.ascii.indexOfIgnoreCase(style_str, s) != null) {
+                if (std.ascii.findIgnoreCase(style_str, s) != null) {
                     self.fuzzy_style -|= @intCast(s.len);
                 }
             }
@@ -963,9 +996,13 @@ pub const CoreText = struct {
 /// noticeably slower because every candidate has to be opened to
 /// probe its CMap.
 pub const Windows = struct {
+    const freetype = @import("freetype");
+
     lib: Library,
 
-    pub fn init(lib: Library) Windows {
+    /// Never fails, but returns an error union to match the other
+    /// discovery backends, whose init can.
+    pub fn init(lib: Library) error{}!Windows {
         return .{ .lib = lib };
     }
 
@@ -1012,16 +1049,76 @@ pub const Windows = struct {
         system_path: ?[:0]const u8,
         user_path: ?[:0]const u8,
 
+        /// Every face of the requested family, best first, built on the
+        /// first call to `next` for a query by family. A family's files
+        /// sort by name, and the first is rarely the one asked for:
+        /// `-Bold.ttf` comes before `-Regular.ttf`, and `-ExtraLight.ttf`
+        /// before both. Callers take the first face, so the order has
+        /// to be the answer.
+        ranked: ?[]Ranked = null,
+        ranked_next: usize = 0,
+
         const State = enum { system, user, done };
 
+        const Ranked = struct {
+            face: DeferredFace,
+            score: Score,
+
+            fn better(_: void, lhs: Ranked, rhs: Ranked) bool {
+                return lhs.score.int() > rhs.score.int();
+            }
+        };
+
         pub fn deinit(self: *DiscoverIterator) void {
+            if (self.ranked) |ranked| {
+                for (ranked[self.ranked_next..]) |*r| r.face.deinit();
+                self.alloc.free(ranked);
+            }
             if (self.dir) |*d| d.close(global.io());
             if (self.system_path) |p| self.alloc.free(p);
             if (self.user_path) |p| self.alloc.free(p);
             self.* = undefined;
         }
 
+        /// The next face, best first for a query by family. A query by
+        /// codepoint alone takes faces in directory order instead: any
+        /// face with the glyph will do, and ranking would mean opening
+        /// every font on the system to find it.
         pub fn next(self: *DiscoverIterator) !?DeferredFace {
+            if (self.desc.family == null) return self.nextMatch();
+
+            if (self.ranked == null) self.ranked = try self.rankAll();
+            const ranked = self.ranked.?;
+            if (self.ranked_next >= ranked.len) return null;
+
+            const face = ranked[self.ranked_next].face;
+            self.ranked_next += 1;
+            return face;
+        }
+
+        /// Every matching face, ordered by `Score`. The sort is stable,
+        /// so faces that score alike stay in directory order.
+        fn rankAll(self: *DiscoverIterator) ![]Ranked {
+            var list: std.ArrayList(Ranked) = .empty;
+            errdefer {
+                for (list.items) |*r| r.face.deinit();
+                list.deinit(self.alloc);
+            }
+
+            while (try self.nextMatch()) |found| {
+                var face = found;
+                errdefer face.deinit();
+                const score: Score = .score(&self.desc, &face.win.?.peek);
+                try list.append(self.alloc, .{ .face = face, .score = score });
+            }
+
+            const ranked = try list.toOwnedSlice(self.alloc);
+            std.mem.sort(Ranked, ranked, {}, Ranked.better);
+            return ranked;
+        }
+
+        /// The next face in directory order that matches the descriptor.
+        fn nextMatch(self: *DiscoverIterator) !?DeferredFace {
             while (true) {
                 // Ensure we have a directory iterator for the current state.
                 if (self.iter == null) {
@@ -1092,8 +1189,7 @@ pub const Windows = struct {
                 "SYSTEMROOT",
             ) catch return null;
             defer self.alloc.free(systemroot);
-            return std.fmt.allocPrintSentinel(
-                self.alloc,
+            return self.alloc.printSentinel(
                 "{s}\\Fonts",
                 .{systemroot},
                 0,
@@ -1106,8 +1202,7 @@ pub const Windows = struct {
                 "LOCALAPPDATA",
             ) catch return null;
             defer self.alloc.free(local_appdata);
-            return std.fmt.allocPrintSentinel(
-                self.alloc,
+            return self.alloc.printSentinel(
                 "{s}\\Microsoft\\Windows\\Fonts",
                 .{local_appdata},
                 0,
@@ -1124,11 +1219,12 @@ pub const Windows = struct {
                 .done => return null,
             };
 
-            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const full_path = std.fmt.bufPrintZ(
+            var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const full_path = std.mem.printSentinel(
                 &path_buf,
                 "{s}\\{s}",
                 .{ dir_path, name },
+                0,
             ) catch return null;
 
             const is_ttc = std.ascii.endsWithIgnoreCase(name, ".ttc");
@@ -1171,7 +1267,7 @@ pub const Windows = struct {
             full_path: []const u8,
             face_index: i32,
         ) !DeferredFace {
-            const path_owned = try self.alloc.dupeZ(u8, full_path);
+            const path_owned = try self.alloc.dupeSentinel(u8, full_path, 0);
             errdefer self.alloc.free(path_owned);
 
             const presentation: Presentation =
@@ -1199,14 +1295,136 @@ pub const Windows = struct {
     /// Compare a face's family against a requested family name. Checks
     /// FreeType's family_name first, then falls back to the SFNT name
     /// table entry.
+    /// How well a face of the requested family answers the descriptor,
+    /// ranked the way CoreText ranks its candidates so a family resolves
+    /// to the same face on both: an exact style name first, then
+    /// italic, then bold, then partial style names. CoreText also
+    /// weighs monospace and glyph count, which separate families, not
+    /// the faces of one.
+    const Score = packed struct {
+        const Backing = @typeInfo(@This()).@"struct".backing_integer.?;
+
+        /// Fewer characters outside the desired style words ranks
+        /// higher, as in CoreText.
+        fuzzy_style: u8 = 0,
+        bold: bool = false,
+        italic: bool = false,
+        exact_style: bool = false,
+
+        fn int(self: Score) Backing {
+            return @bitCast(self);
+        }
+
+        fn score(desc: *const Descriptor, face: *Face) Score {
+            const handle = face.face.handle;
+            const flags = handle.*.style_flags;
+            const is_bold = (flags & freetype.c.FT_STYLE_FLAG_BOLD) != 0;
+            const is_italic = (flags & freetype.c.FT_STYLE_FLAG_ITALIC) != 0;
+            const style_name: []const u8 =
+                if (handle.*.style_name) |s| std.mem.span(s) else "";
+            return fromTraits(desc, style_name, is_bold, is_italic);
+        }
+
+        /// The ranking alone, apart from the face it is read from.
+        fn fromTraits(
+            desc: *const Descriptor,
+            style_name: []const u8,
+            is_bold: bool,
+            is_italic: bool,
+        ) Score {
+            // An explicit style is the only one, and exact; it lives
+            // here so the slice outlives this call's use of it.
+            const explicit = [_][:0]const u8{desc.style orelse ""};
+            const desired: []const [:0]const u8 =
+                if (desc.style != null) &explicit else traitStyles(desc);
+
+            var fuzzy: u8 = std.math.cast(u8, style_name.len) orelse std.math.maxInt(u8);
+            for (desired) |s| {
+                if (std.ascii.findIgnoreCase(style_name, s) != null) {
+                    fuzzy -|= std.math.cast(u8, s.len) orelse std.math.maxInt(u8);
+                }
+            }
+
+            return .{
+                .exact_style = std.ascii.eqlIgnoreCase(style_name, desired[0]),
+                .italic = desc.italic == is_italic,
+                .bold = desc.bold == is_bold,
+                .fuzzy_style = std.math.maxInt(u8) -| fuzzy,
+            };
+        }
+
+        /// The style names bold and italic ask for when no style is
+        /// named, the first one exact, as CoreText's are.
+        fn traitStyles(desc: *const Descriptor) []const [:0]const u8 {
+            if (desc.bold) {
+                if (desc.italic) return &.{ "bold italic", "bold", "italic", "oblique" };
+                return &.{ "bold", "upright" };
+            }
+            if (desc.italic) return &.{ "italic", "regular", "oblique" };
+            return &.{ "regular", "upright" };
+        }
+    };
+
     fn familyMatches(face: *Face, family: [:0]const u8) bool {
         const ft_family: ?[*:0]const u8 = face.face.handle.*.family_name;
         if (ft_family) |f| {
             if (std.ascii.eqlIgnoreCase(std.mem.span(f), family)) return true;
         }
-        var buf: [256]u8 = undefined;
-        const sfnt = face.name(&buf) catch "";
-        return sfnt.len > 0 and std.ascii.eqlIgnoreCase(sfnt, family);
+
+        // FreeType keeps one family name, and a font can carry several:
+        // JetBrainsMono Nerd Font Mono names its typographic family
+        // "JetBrainsMono Nerd Font Mono" for en-US and "JetBrainsMono NFM"
+        // for en-GB, and FreeType keeps the last English one. Any family
+        // name the font gives, in any record, is a name it answers to,
+        // as it is for fontconfig and DirectWrite.
+        const count = face.face.getSfntNameCount();
+        for (0..count) |i| {
+            const entry = face.face.getSfntName(i) catch continue;
+            const is_family_name =
+                entry.name_id == freetype.c.TT_NAME_ID_FONT_FAMILY or
+                entry.name_id == freetype.c.TT_NAME_ID_TYPOGRAPHIC_FAMILY;
+            if (!is_family_name) continue;
+
+            // Three UTF-8 bytes per UTF-16 unit at most.
+            var buf: [768]u8 = undefined;
+            const raw = entry.string[0..entry.string_len];
+            const name = nameRecordUtf8(
+                entry.platform_id,
+                entry.encoding_id,
+                raw,
+                &buf,
+            ) orelse continue;
+            if (std.ascii.eqlIgnoreCase(name, family)) return true;
+        }
+        return false;
+    }
+
+    /// A name record's string as UTF-8, or null when it cannot be read.
+    /// Unicode-platform records and Microsoft Unicode records (BMP or
+    /// full repertoire) are UTF-16BE. Macintosh records are taken as
+    /// they are: a family name in Roman encoding is ASCII in practice,
+    /// and one in another script never equals a name typed in UTF-8.
+    fn nameRecordUtf8(
+        platform_id: c_ushort,
+        encoding_id: c_ushort,
+        raw: []const u8,
+        buf: []u8,
+    ) ?[]const u8 {
+        const is_utf16 = switch (platform_id) {
+            freetype.c.TT_PLATFORM_APPLE_UNICODE => true,
+            freetype.c.TT_PLATFORM_MICROSOFT => encoding_id == freetype.c.TT_MS_ID_UNICODE_CS or
+                encoding_id == freetype.c.TT_MS_ID_UCS_4,
+            else => false,
+        };
+        if (!is_utf16) return raw;
+
+        if (raw.len % 2 != 0) return null;
+        var units: [256]u16 = undefined;
+        const count = raw.len / 2;
+        if (count > units.len) return null;
+        for (0..count) |i| units[i] = std.mem.readInt(u16, raw[i * 2 ..][0..2], .big);
+        const len = std.unicode.utf16LeToUtf8(buf, units[0..count]) catch return null;
+        return buf[0..len];
     }
 };
 
@@ -1234,7 +1452,7 @@ test "fontconfig" {
     var lib = try Library.init(alloc);
     defer lib.deinit();
 
-    var fc = Fontconfig.init(lib);
+    var fc = try Fontconfig.init(lib);
     defer fc.deinit();
     var it = try fc.discover(alloc, .{ .family = "monospace", .size = 12 });
     defer it.deinit();
@@ -1249,7 +1467,7 @@ test "fontconfig codepoint" {
     var lib = try Library.init(alloc);
     defer lib.deinit();
 
-    var fc = Fontconfig.init(lib);
+    var fc = try Fontconfig.init(lib);
     defer fc.deinit();
     var it = try fc.discover(alloc, .{ .codepoint = 'A', .size = 12 });
     defer it.deinit();
@@ -1274,7 +1492,7 @@ test "coretext" {
     var lib = try Library.init(alloc);
     defer lib.deinit();
 
-    var ct = CoreText.init(lib);
+    var ct = try CoreText.init(lib);
     defer ct.deinit();
     var it = try ct.discover(alloc, .{ .family = "Monaco", .size = 12 });
     defer it.deinit();
@@ -1295,7 +1513,7 @@ test "coretext codepoint" {
     var lib = try Library.init(alloc);
     defer lib.deinit();
 
-    var ct = CoreText.init(lib);
+    var ct = try CoreText.init(lib);
     defer ct.deinit();
     var it = try ct.discover(alloc, .{ .codepoint = 'A', .size = 12 });
     defer it.deinit();
@@ -1327,7 +1545,7 @@ test "coretext sorting" {
     var lib = try Library.init(alloc);
     defer lib.deinit();
 
-    var ct = CoreText.init(lib);
+    var ct = try CoreText.init(lib);
     defer ct.deinit();
 
     // We try to get a Regular, Italic, Bold, & Bold Italic version of SF Pro,
@@ -1403,7 +1621,7 @@ test "windows" {
     var lib = try Library.init(alloc);
     defer lib.deinit();
 
-    var win = Windows.init(lib);
+    var win = try Windows.init(lib);
     defer win.deinit();
 
     // Arial ships on every stock Windows install.
@@ -1413,4 +1631,71 @@ test "windows" {
     var face = (try it.next()) orelse return error.TestFontNotFound;
     defer face.deinit();
     try testing.expect(face.hasCodepoint('A', null));
+}
+
+test "windows name records decode UTF-16BE on the Unicode and Microsoft platforms" {
+    if (options.backend != .freetype_windows) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const ft = Windows.freetype.c;
+    var buf: [768]u8 = undefined;
+
+    // "Iosevka NFM" as the name table stores it for Windows en-US.
+    const utf16be = "\x00I\x00o\x00s\x00e\x00v\x00k\x00a\x00 \x00N\x00F\x00M";
+    try testing.expectEqualStrings("Iosevka NFM", Windows.nameRecordUtf8(ft.TT_PLATFORM_MICROSOFT, ft.TT_MS_ID_UNICODE_CS, utf16be, &buf).?);
+    try testing.expectEqualStrings("Iosevka NFM", Windows.nameRecordUtf8(ft.TT_PLATFORM_MICROSOFT, ft.TT_MS_ID_UCS_4, utf16be, &buf).?);
+    try testing.expectEqualStrings("Iosevka NFM", Windows.nameRecordUtf8(ft.TT_PLATFORM_APPLE_UNICODE, 3, utf16be, &buf).?);
+
+    // A Japanese family name, so a non-ASCII font-family can match.
+    const sarasa = "\x66\xf4\x7d\x17\x7b\x49\x5e\x45\x30\xb4\x30\xb7\x30\xc3\x30\xaf";
+    try testing.expectEqualStrings("更紗等幅ゴシック", Windows.nameRecordUtf8(ft.TT_PLATFORM_MICROSOFT, ft.TT_MS_ID_UNICODE_CS, sarasa, &buf).?);
+
+    // Macintosh Roman is read as it is.
+    try testing.expectEqualStrings("Iosevka NFM", Windows.nameRecordUtf8(ft.TT_PLATFORM_MACINTOSH, ft.TT_MAC_ID_ROMAN, "Iosevka NFM", &buf).?);
+
+    // A UTF-16 record of odd length is not a name.
+    try testing.expect(Windows.nameRecordUtf8(ft.TT_PLATFORM_MICROSOFT, ft.TT_MS_ID_UNICODE_CS, "\x00I\x00", &buf) == null);
+}
+
+test "windows ranks a family's faces as CoreText does" {
+    if (options.backend != .freetype_windows) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const Score = Windows.Score;
+
+    // Iosevka Nerd Font Mono's faces in the order its files sort, with
+    // the bold and italic flags FreeType reads from them.
+    const Face_ = struct { style: []const u8, bold: bool, italic: bool };
+    const faces = [_]Face_{
+        .{ .style = "Bold", .bold = true, .italic = false },
+        .{ .style = "Bold Italic", .bold = true, .italic = true },
+        .{ .style = "ExtraLight", .bold = false, .italic = false },
+        .{ .style = "Italic", .bold = false, .italic = true },
+        .{ .style = "Light", .bold = false, .italic = false },
+        .{ .style = "Regular", .bold = false, .italic = false },
+        .{ .style = "Thin", .bold = false, .italic = false },
+    };
+
+    const best = struct {
+        fn of(desc: Descriptor, list: []const Face_) []const u8 {
+            var top: usize = 0;
+            var top_score = Score.fromTraits(&desc, list[0].style, list[0].bold, list[0].italic).int();
+            for (list[1..], 1..) |f, i| {
+                const s = Score.fromTraits(&desc, f.style, f.bold, f.italic).int();
+                if (s > top_score) {
+                    top = i;
+                    top_score = s;
+                }
+            }
+            return list[top].style;
+        }
+    }.of;
+
+    try testing.expectEqualStrings("Regular", best(.{ .family = "Iosevka" }, &faces));
+    try testing.expectEqualStrings("Bold", best(.{ .family = "Iosevka", .bold = true }, &faces));
+    try testing.expectEqualStrings("Italic", best(.{ .family = "Iosevka", .italic = true }, &faces));
+    try testing.expectEqualStrings("Bold Italic", best(.{ .family = "Iosevka", .bold = true, .italic = true }, &faces));
+
+    // A named style wins over the traits.
+    try testing.expectEqualStrings("Light", best(.{ .family = "Iosevka", .style = "Light" }, &faces));
 }

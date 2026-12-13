@@ -24,6 +24,14 @@ const termio = @import("../termio.zig");
 const Command = @import("../Command.zig");
 const ptypkg = @import("../pty.zig");
 const Pty = ptypkg.Pty;
+
+/// WSL integration (pkg/wsl) exists only on Windows; elsewhere the
+/// bridge type is empty so the field can still be declared.
+const wsl = switch (builtin.os.tag) {
+    .windows => @import("wsl"),
+    else => void,
+};
+const WslBridgePty = if (builtin.os.tag == .windows) wsl.bridge.Pty else struct {};
 const EnvMap = std.process.Environ.Map;
 const PasswdEntry = internal_os.passwd.Entry;
 const windows = internal_os.windows;
@@ -31,6 +39,33 @@ const ProcessInfo = @import("../pty.zig").ProcessInfo;
 const compat_fd = @import("../lib/compat/fd.zig");
 
 const log = std.log.scoped(.io_exec);
+
+/// The read-thread quit pipe comes from internal_os.pipe: Win32 handles
+/// on Windows, descriptors elsewhere. std.c's close and write are not in
+/// the MSVC CRT, so the Windows side goes through Win32 directly.
+fn quitPipeClose(fd: posix.fd_t) void {
+    if (comptime builtin.os.tag == .windows) {
+        _ = windows.exp.kernel32.CloseHandle(fd);
+    } else {
+        _ = posix.system.close(fd);
+    }
+}
+
+/// Write to the quit pipe, reporting the outcome as an errno so the
+/// caller can treat a closed reader (EPIPE) as success.
+fn quitPipeWrite(fd: posix.fd_t, bytes: []const u8) posix.E {
+    if (comptime builtin.os.tag == .windows) {
+        var written: windows.DWORD = 0;
+        if (windows.exp.kernel32.WriteFile(fd, bytes.ptr, @intCast(bytes.len), &written, null) == windows.FALSE) {
+            return switch (windows.GetLastError()) {
+                .BROKEN_PIPE, .NO_DATA => .PIPE,
+                else => .IO,
+            };
+        }
+        return .SUCCESS;
+    }
+    return posix.errno(posix.system.write(fd, bytes.ptr, bytes.len));
+}
 
 /// The termios poll rate in milliseconds.
 const TERMIOS_POLL_MS = 200;
@@ -123,8 +158,8 @@ pub fn threadEnter(
     // Create our pipe that we'll use to kill our read thread.
     // pipe[0] is the read end, pipe[1] is the write end.
     const pipe = try internal_os.pipe();
-    errdefer _ = posix.system.close(pipe[0]);
-    errdefer _ = posix.system.close(pipe[1]);
+    errdefer quitPipeClose(pipe[0]);
+    errdefer quitPipeClose(pipe[1]);
 
     // Setup our stream so that we can write.
     var stream = xev.Stream.initFd(pty_fds.write);
@@ -139,7 +174,7 @@ pub fn threadEnter(
     // Start our read thread
     const read_thread = try std.Thread.spawn(
         .{},
-        if (builtin.os.tag == .windows) ReadThread.threadMainWindows else ReadThread.threadMainPosix,
+        if (builtin.target.os.tag == .windows) ReadThread.threadMainWindows else ReadThread.threadMainPosix,
         .{ pty_fds.read, io, pipe[0] },
     );
     read_thread.setName(global.io(), "io-reader") catch {};
@@ -181,7 +216,7 @@ pub fn threadEnter(
     // Start our termios timer. We don't support this on Windows.
     // Fundamentally, we could support this on Windows so we're just
     // waiting for someone to implement it.
-    if (comptime builtin.os.tag != .windows) {
+    if (comptime builtin.target.os.tag != .windows) {
         termios_timer.run(
             td.loop,
             &td.backend.exec.termios_timer_c,
@@ -203,7 +238,7 @@ pub fn threadExit(self: *Exec, td: *termio.Termio.ThreadData) void {
     // Quit our read thread after exiting the subprocess so that
     // we don't get stuck waiting for data to stop flowing if it is
     // a particularly noisy process.
-    switch (posix.errno(posix.system.write(exec.read_thread_pipe, "x", 1))) {
+    switch (quitPipeWrite(exec.read_thread_pipe, "x")) {
         .SUCCESS => {},
 
         // EPIPE means that our read thread is closed already, which is
@@ -216,7 +251,7 @@ pub fn threadExit(self: *Exec, td: *termio.Termio.ThreadData) void {
         ),
     }
 
-    if (comptime builtin.os.tag == .windows) {
+    if (comptime builtin.target.os.tag == .windows) {
         // Interrupt the blocking read so the thread can see the quit message
         if (windows.exp.kernel32.CancelIoEx(exec.read_thread_fd, null) == windows.FALSE) {
             switch (windows.GetLastError()) {
@@ -236,11 +271,14 @@ pub fn focusGained(
 ) !void {
     _ = self;
 
+    // termios timer is not yet implemented on Windows
+    if (comptime builtin.os.tag == .windows) return;
+
     assert(td.backend == .exec);
     const execdata = &td.backend.exec;
 
     // Windows has no termios, so there is nothing to poll.
-    if (comptime builtin.os.tag == .windows) return;
+    if (comptime builtin.target.os.tag == .windows) return;
 
     if (!focused) {
         // Flag the timer to end on the next iteration. This is
@@ -326,7 +364,7 @@ fn termiosTimer(
     // timer on windows but we want this assertion to fire if
     // we ever do start the timer on windows.
     // TODO: support on windows
-    if (comptime builtin.os.tag == .windows) {
+    if (comptime builtin.target.os.tag == .windows) {
         @panic("termios timer not implemented on Windows");
     }
 
@@ -547,7 +585,7 @@ pub const ThreadData = struct {
     termios_mode: ptypkg.Mode = .{},
 
     pub fn deinit(self: *ThreadData, alloc: Allocator) void {
-        _ = posix.system.close(self.read_thread_pipe);
+        quitPipeClose(self.read_thread_pipe);
 
         // Clear our write pool. We know we aren't ever going to do
         // any more IO since we stop our data stream below so we can just
@@ -567,6 +605,10 @@ pub const ThreadData = struct {
 
 pub const Config = struct {
     command: ?configpkg.Command = null,
+
+    /// The environment for the subprocess. init takes ownership of this
+    /// whether or not it succeeds, so the caller must not free it after
+    /// calling init.
     env: EnvMap,
     env_override: configpkg.RepeatableStringMap = .{},
     shell_integration: configpkg.Config.ShellIntegration = .detect,
@@ -575,17 +617,14 @@ pub const Config = struct {
     working_directory: ?[]const u8 = null,
     resources_dir: ?[]const u8,
     term: []const u8,
+    wsl_bridge: bool = true,
 
     rt_pre_exec_info: Command.RtPreExecInfo,
     rt_post_fork_info: Command.RtPostForkInfo,
 };
 
 const Subprocess = struct {
-    const c = @cImport({
-        @cInclude("errno.h");
-        @cInclude("signal.h");
-        @cInclude("unistd.h");
-    });
+    const c = @import("posix_c");
 
     arena: std.heap.ArenaAllocator,
     cwd: ?[:0]const u8,
@@ -595,6 +634,11 @@ const Subprocess = struct {
     screen_size: renderer.ScreenSize,
     pty: ?Pty = null,
     process: ?Process = null,
+
+    /// Set when the surface opted into the WSL pty bridge; start()
+    /// then goes through startWslBridge instead of ConPTY.
+    wsl_bridge_cfg: ?WslBridgeConfig = null,
+    bridge: ?WslBridgePty = null,
 
     rt_pre_exec_info: Command.RtPreExecInfo,
     rt_post_fork_info: Command.RtPostForkInfo,
@@ -606,6 +650,18 @@ const Subprocess = struct {
 
         /// Flatpak DBus command
         flatpak: FlatpakHostCommand,
+    };
+
+    const WslBridgeConfig = struct {
+        /// The user's full `wsl [args]` argv; startWslBridge hands it to
+        /// wsl.Invocation.parse for the distro and in-distro command.
+        wsl_argv: []const [:0]const u8,
+        term: [:0]const u8,
+    };
+
+    const PtyFds = struct {
+        read: Pty.Fd,
+        write: Pty.Fd,
     };
 
     const ArgsFormatter = struct {
@@ -631,6 +687,7 @@ const Subprocess = struct {
         // Get our env. If a default env isn't provided by the caller
         // then we get it ourselves.
         var env = cfg.env;
+        errdefer env.deinit();
 
         // If we have a resources dir then set our env var
         if (cfg.resources_dir) |dir| {
@@ -650,8 +707,8 @@ const Subprocess = struct {
 
             // Assume that the resources directory is adjacent to the terminfo
             // database
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
-            const dir = try std.fmt.bufPrint(&buf, "{s}/terminfo", .{
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const dir = try std.mem.print(&buf, "{s}/terminfo", .{
                 std.fs.path.dirname(base) orelse unreachable,
             });
             try env.put("TERMINFO", dir);
@@ -675,7 +732,7 @@ const Subprocess = struct {
                 break :ghostty_path;
             }
 
-            var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+            var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const exe_bin_path = exe_buf[0 .. std.process.executablePath(
                 global.io(),
                 &exe_buf,
@@ -715,10 +772,10 @@ const Subprocess = struct {
         if (comptime builtin.target.os.tag.isDarwin()) darwin: {
             const resources_dir = cfg.resources_dir orelse break :darwin;
 
-            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
 
             const xdg_data_dir_key = "XDG_DATA_DIRS";
-            if (std.fmt.bufPrint(&buf, "{s}/..", .{resources_dir})) |data_dir| {
+            if (std.mem.print(&buf, "{s}/..", .{resources_dir})) |data_dir| {
                 try env.put(
                     xdg_data_dir_key,
                     try appendEnv(
@@ -732,7 +789,7 @@ const Subprocess = struct {
             }
 
             const manpath_key = "MANPATH";
-            if (std.fmt.bufPrint(&buf, "{s}/../man", .{resources_dir})) |man_dir| {
+            if (std.mem.print(&buf, "{s}/../man", .{resources_dir})) |man_dir| {
                 // Always append with colon in front, as it mean that if
                 // `MANPATH` is empty, then it should be treated as an extra
                 // path instead of overriding all paths set by OS.
@@ -762,7 +819,7 @@ const Subprocess = struct {
         // Setup our shell integration, if we can.
         const shell_command: configpkg.Command = shell: {
             const default_shell_command: configpkg.Command =
-                cfg.command orelse .{ .shell = switch (builtin.os.tag) {
+                cfg.command orelse .{ .shell = switch (builtin.target.os.tag) {
                     .windows => "cmd.exe",
                     else => "sh",
                 } };
@@ -841,7 +898,7 @@ const Subprocess = struct {
 
                 // The comptime here is important to ensure the full slice
                 // is put into the binary data and not the stack.
-                break :oom comptime switch (builtin.os.tag) {
+                break :oom comptime switch (builtin.target.os.tag) {
                     .windows => &.{"cmd.exe"},
                     else => &.{"/bin/sh"},
                 };
@@ -854,7 +911,7 @@ const Subprocess = struct {
         // We have to copy the cwd because there is no guarantee that
         // pointers in full_config remain valid.
         const cwd: ?[:0]u8 = if (cfg.working_directory) |cwd|
-            try alloc.dupeZ(u8, cwd)
+            try alloc.dupeSentinel(u8, cwd, 0)
         else
             null;
 
@@ -867,11 +924,30 @@ const Subprocess = struct {
         // https://github.com/ghostty-org/ghostty/discussions/7769
         if (cwd) |pwd| try env.put("PWD", pwd);
 
+        // Route WSL sessions through the pty bridge instead of ConPTY:
+        // any session whose command is `wsl`/`wsl.exe` qualifies, so a
+        // pwsh tab stays on ConPTY while a `wsl` tab bypasses it.
+        //
+        // All arena allocations must finish before the struct literal
+        // below: `.arena = arena` copies the arena by value, snapshotting
+        // its position, and any dupe evaluated as a sibling field would
+        // be lost from that copy — later start() allocations would then
+        // reuse and clobber those bytes. Hoisting them here keeps the
+        // copied arena's position past every allocation.
+        const wsl_bridge_cfg: ?WslBridgeConfig = if (comptime builtin.os.tag == .windows) bridge: {
+            if (!cfg.wsl_bridge or args.len == 0 or !wsl.isCommand(args[0])) break :bridge null;
+            break :bridge .{
+                .wsl_argv = args,
+                .term = try alloc.dupeSentinel(u8, cfg.term, 0),
+            };
+        } else null;
+
         return .{
             .arena = arena,
             .env = env,
             .cwd = cwd,
             .args = args,
+            .wsl_bridge_cfg = wsl_bridge_cfg,
 
             .rt_pre_exec_info = cfg.rt_pre_exec_info,
             .rt_post_fork_info = cfg.rt_post_fork_info,
@@ -886,6 +962,12 @@ const Subprocess = struct {
     pub fn deinit(self: *Subprocess) void {
         self.stop();
         if (self.pty) |*pty| pty.deinit();
+        if (comptime builtin.os.tag == .windows) {
+            if (self.bridge) |*bridge| {
+                bridge.deinit();
+                self.bridge = null;
+            }
+        }
         if (self.env) |*env| env.deinit();
         self.arena.deinit();
         self.* = undefined;
@@ -893,11 +975,14 @@ const Subprocess = struct {
 
     /// Start the subprocess. If the subprocess is already started this
     /// will crash.
-    pub fn start(self: *Subprocess, alloc: Allocator) !struct {
-        read: Pty.Fd,
-        write: Pty.Fd,
-    } {
+    pub fn start(self: *Subprocess, alloc: Allocator) !PtyFds {
         assert(self.pty == null and self.process == null);
+
+        // A WSL bridge session has no ConPTY at all: the pty lives
+        // inside the distro and wsl.exe is both pipe and process.
+        if (comptime builtin.os.tag == .windows) {
+            if (self.wsl_bridge_cfg) |bcfg| return try self.startWslBridge(alloc, bcfg);
+        }
 
         // This function is funny because on POSIX systems it can
         // fail in the forked process. This is flipped to true if
@@ -914,7 +999,7 @@ const Subprocess = struct {
         });
         self.pty = pty;
         errdefer if (!in_child) {
-            if (comptime builtin.os.tag != .windows) {
+            if (comptime builtin.target.os.tag != .windows) {
                 _ = posix.system.close(pty.slave);
             }
 
@@ -925,7 +1010,7 @@ const Subprocess = struct {
         // Cleanup we only run in our parent when we successfully start
         // the process.
         defer if (!in_child and self.process != null) {
-            if (comptime builtin.os.tag != .windows) {
+            if (comptime builtin.target.os.tag != .windows) {
                 // Once our subcommand is started we can close the slave
                 // side. This prevents the slave fd from being leaked to
                 // future children.
@@ -1023,20 +1108,20 @@ const Subprocess = struct {
             .args = self.args,
             .env = if (self.env) |*env| env else null,
             .cwd = cwd,
-            .stdin = if (builtin.os.tag == .windows) null else .{
+            .stdin = if (builtin.target.os.tag == .windows) null else .{
                 .handle = pty.slave,
                 .flags = .{ .nonblocking = false },
             },
-            .stdout = if (builtin.os.tag == .windows) null else .{
+            .stdout = if (builtin.target.os.tag == .windows) null else .{
                 .handle = pty.slave,
                 .flags = .{ .nonblocking = false },
             },
-            .stderr = if (builtin.os.tag == .windows) null else .{
+            .stderr = if (builtin.target.os.tag == .windows) null else .{
                 .handle = pty.slave,
                 .flags = .{ .nonblocking = false },
             },
-            .pseudo_console = if (builtin.os.tag == .windows) pty.pseudo_console else {},
-            .os_pre_exec = switch (comptime builtin.os.tag) {
+            .pseudo_console = if (builtin.target.os.tag == .windows) pty.pseudo_console else {},
+            .os_pre_exec = switch (comptime builtin.target.os.tag) {
                 .windows => null,
                 else => f: {
                     const f = struct {
@@ -1080,7 +1165,7 @@ const Subprocess = struct {
         log.info("started subcommand path={s} pid={?}", .{ self.args[0], cmd.pid });
 
         self.process = .{ .fork_exec = cmd };
-        return switch (builtin.os.tag) {
+        return switch (builtin.target.os.tag) {
             .windows => .{
                 .read = pty.out_pipe,
                 .write = pty.in_pipe,
@@ -1090,6 +1175,102 @@ const Subprocess = struct {
                 .read = pty.master,
                 .write = pty.master,
             },
+        };
+    }
+
+    /// Start a session through the WSL pty bridge instead of ConPTY
+    /// (GhosttyWin32#206). wsl.exe runs ghostty-wsl-bridge, which owns
+    /// a real Linux pty; see pkg/wsl/bridge/Pty.zig for the pipe layout.
+    /// The binary is started by name and is the user's to install, so
+    /// whether it is there cannot be answered from this side without
+    /// asking the distribution. It is not asked: `wsl-bridge` is off
+    /// unless someone turned it on, and someone who turned it on is
+    /// better served by the shell saying `not found` in the surface
+    /// than by a silent ConPTY session that behaves differently.
+    fn startWslBridge(
+        self: *Subprocess,
+        alloc: Allocator,
+        bcfg: WslBridgeConfig,
+    ) !PtyFds {
+        const size: WslBridgePty.winsize = .{
+            .ws_row = std.math.cast(u16, self.grid_size.rows) orelse std.math.maxInt(u16),
+            .ws_col = std.math.cast(u16, self.grid_size.columns) orelse std.math.maxInt(u16),
+            .ws_xpixel = std.math.cast(u16, self.screen_size.width) orelse std.math.maxInt(u16),
+            .ws_ypixel = std.math.cast(u16, self.screen_size.height) orelse std.math.maxInt(u16),
+        };
+        self.bridge = try WslBridgePty.open(global.io(), size);
+        const bridge = &(self.bridge.?);
+        errdefer {
+            bridge.deinit();
+            self.bridge = null;
+        }
+
+        const arena = self.arena.allocator();
+        const launch: wsl.bridge.Launch = .{
+            .invocation = wsl.Invocation.parse(bcfg.wsl_argv),
+            .cols = size.ws_col,
+            .rows = size.ws_row,
+            .term = bcfg.term,
+        };
+        const args = try launch.argv(arena);
+
+        const cwd: ?[:0]const u8 = if (self.cwd) |proposed| cwd: {
+            if (std.Io.Dir.cwd().access(global.io(), proposed, .{})) {
+                break :cwd proposed;
+            } else |err| {
+                log.warn("cannot access cwd, ignoring: {}", .{err});
+                break :cwd null;
+            }
+        } else null;
+
+        var cmd: Command = .{
+            .path = args[0],
+            .args = args,
+            .env = if (self.env) |*env| env else null,
+            .cwd = cwd,
+            // Anonymous pipes are synchronous handles.
+            .stdin = .{ .handle = bridge.child_stdin, .flags = .{ .nonblocking = false } },
+            .stdout = .{ .handle = bridge.child_stdout, .flags = .{ .nonblocking = false } },
+            // stdout is a frame stream now, so diagnostics get their own
+            // pipe; the bridge relays them into the terminal.
+            .stderr = .{ .handle = bridge.child_stderr, .flags = .{ .nonblocking = false } },
+            .pseudo_console = null,
+            .os_pre_exec = null,
+            .rt_pre_exec = if (comptime @hasDecl(apprt.runtime, "pre_exec")) apprt.runtime.pre_exec.preExec else null,
+            .rt_pre_exec_info = self.rt_pre_exec_info,
+            .rt_post_fork = if (comptime @hasDecl(apprt.runtime, "post_fork")) apprt.runtime.post_fork.postFork else null,
+            .rt_post_fork_info = self.rt_post_fork_info,
+            .data = self,
+        };
+        try cmd.start(alloc);
+        errdefer killCommand(&cmd) catch |err| {
+            log.warn("error killing command during cleanup err={}", .{err});
+        };
+        log.info("started WSL bridge session pid={?}", .{cmd.pid});
+        self.process = .{ .fork_exec = cmd };
+
+        // Tie wsl.exe's lifetime to ours so a crash can't orphan it.
+        if (cmd.pid) |pid| bridge.superviseProcess(pid);
+
+        bridge.closeChildSide();
+        try bridge.startPump();
+
+        // The command line only carried cols/rows; deliver the pixel
+        // sizes too now that frames flow.
+        bridge.setSize(bridge.size) catch |err| {
+            log.warn("error sending initial size to WSL bridge err={}", .{err});
+        };
+
+        // Successful start: drop state only needed for spawning, same
+        // as the ConPTY path.
+        if (self.env) |*env| {
+            env.deinit();
+            self.env = null;
+        }
+
+        return .{
+            .read = bridge.out_pipe,
+            .write = bridge.in_pipe,
         };
     }
 
@@ -1140,6 +1321,17 @@ const Subprocess = struct {
         self.grid_size = grid_size;
         self.screen_size = screen_size;
 
+        if (comptime builtin.os.tag == .windows) {
+            if (self.bridge) |*bridge| {
+                return try bridge.setSize(.{
+                    .ws_row = std.math.cast(u16, grid_size.rows) orelse std.math.maxInt(u16),
+                    .ws_col = std.math.cast(u16, grid_size.columns) orelse std.math.maxInt(u16),
+                    .ws_xpixel = std.math.cast(u16, screen_size.width) orelse std.math.maxInt(u16),
+                    .ws_ypixel = std.math.cast(u16, screen_size.height) orelse std.math.maxInt(u16),
+                });
+            }
+        }
+
         if (self.pty) |*pty| {
             // It is theoretically possible for the grid or screen size to
             // exceed u16, although the terminal in that case isn't very
@@ -1159,7 +1351,7 @@ const Subprocess = struct {
     /// exit code.
     fn killCommand(command: *Command) !void {
         if (command.pid) |pid| {
-            switch (builtin.os.tag) {
+            switch (builtin.target.os.tag) {
                 .windows => {
                     if (windows.exp.kernel32.TerminateProcess(pid, 0) == windows.FALSE) {
                         return windows.unexpectedError(windows.GetLastError());
@@ -1262,6 +1454,15 @@ const Subprocess = struct {
     pub fn getProcessInfo(self: *Subprocess, comptime info: ProcessInfo) ?ProcessInfo.Type(info) {
         const pty = &(self.pty orelse return null);
         return pty.getProcessInfo(info);
+    }
+
+    /// The foreground process name of a WSL bridge session, copied into
+    /// `out`. Returns 0 for non-bridge sessions: their foreground
+    /// process is a Windows pid the host can resolve by itself.
+    pub fn foregroundProcessName(self: *Subprocess, out: []u8) usize {
+        if (comptime builtin.os.tag != .windows) return 0;
+        var bridge = &(self.bridge orelse return 0);
+        return bridge.foregroundName(out);
     }
 };
 
@@ -1415,7 +1616,7 @@ pub const ReadThread = struct {
         // Right now, on Darwin, `std.Thread.setName` can only name the current
         // thread, and we have no way to get the current thread from within it,
         // so instead we use this code to name the thread instead.
-        if (builtin.os.tag.isDarwin()) {
+        if (builtin.target.os.tag.isDarwin()) {
             internal_os.macos.pthread_setname_np(&"io-reader".*);
             setQosClass();
         }
@@ -1470,7 +1671,7 @@ pub const ReadThread = struct {
             return;
         };
         defer gather_thread.join();
-        if (comptime !builtin.os.tag.isDarwin()) {
+        if (comptime !builtin.target.os.tag.isDarwin()) {
             gather_thread.setName(global.io(), "io-gather") catch {};
         }
 
@@ -1523,7 +1724,7 @@ pub const ReadThread = struct {
     /// and publishes each batch to the parse stage. This thread owns
     /// all fd monitoring, including the quit fd.
     fn gatherMainPosix(fd: posix.fd_t, quit: posix.fd_t, pipeline: *Pipeline) void {
-        if (builtin.os.tag.isDarwin()) {
+        if (builtin.target.os.tag.isDarwin()) {
             internal_os.macos.pthread_setname_np(&"io-gather".*);
             setQosClass();
         }
@@ -1776,7 +1977,7 @@ pub const ReadThread = struct {
 
     fn threadMainWindows(fd: posix.fd_t, io: *termio.Termio, quit: posix.fd_t) void {
         // Always close our end of the pipe when we exit.
-        defer _ = posix.system.close(quit);
+        defer quitPipeClose(quit);
 
         // Setup our crash metadata
         crash.sentry.thread_state = .{
@@ -1794,6 +1995,18 @@ pub const ReadThread = struct {
                     switch (err) {
                         // Check for a quit signal
                         .OPERATION_ABORTED => break,
+
+                        // The write side is gone: the child exited (a
+                        // WSL bridge session) or the pty was torn down.
+                        // Wait for the quit signal so surface teardown
+                        // stays in charge of shutdown ordering.
+                        .BROKEN_PIPE => {
+                            log.info("pty pipe closed, read thread waiting for quit", .{});
+                            var quit_buf: [1]u8 = undefined;
+                            var quit_n: windows.DWORD = 0;
+                            _ = windows.exp.kernel32.ReadFile(quit, &quit_buf, 1, &quit_n, null);
+                            return;
+                        },
 
                         else => {
                             log.err("io reader error err={}", .{err});
@@ -1944,8 +2157,7 @@ fn execCommand(
                 // Use "exec" to replace the bash process with
                 // our intended command so we don't have a parent
                 // process hanging around.
-                const cmd = try std.fmt.allocPrintSentinel(
-                    alloc,
+                const cmd = try alloc.printSentinel(
                     "exec -l {s}",
                     .{v},
                     0,
@@ -1974,7 +2186,7 @@ fn execCommand(
             var args: std.ArrayList([:0]const u8) = try .initCapacity(alloc, 4);
             defer args.deinit(alloc);
 
-            if (comptime builtin.os.tag == .windows) {
+            if (comptime builtin.target.os.tag == .windows) {
                 // On Windows we run the shell value directly rather than
                 // wrapping in `cmd.exe /C <shell>`. An intermediate cmd
                 // process is wasteful for the common case (`wsl ~`,
@@ -2000,11 +2212,11 @@ fn execCommand(
                             try alloc.dupe(u8, v)
                     else
                         try alloc.dupe(u8, v);
-                    try args.append(alloc, try alloc.dupeZ(u8, argv0));
+                    try args.append(alloc, try alloc.dupeSentinel(u8, argv0, 0));
                 } else {
                     var it = std.mem.tokenizeAny(u8, v, " \t");
                     while (it.next()) |tok| {
-                        try args.append(alloc, try alloc.dupeZ(u8, tok));
+                        try args.append(alloc, try alloc.dupeSentinel(u8, tok, 0));
                     }
                 }
                 break :shell try args.toOwnedSlice(alloc);
@@ -2049,7 +2261,7 @@ fn appendEnvAlways(
     current: []const u8,
     value: []const u8,
 ) Allocator.Error![]u8 {
-    return try std.fmt.allocPrint(alloc, "{s}{c}{s}", .{
+    return try alloc.print("{s}{c}{s}", .{
         current,
         std.fs.path.delimiter,
         value,
@@ -2063,8 +2275,13 @@ pub fn getProcessInfo(self: *Exec, comptime info: ProcessInfo) ?ProcessInfo.Type
     return self.subprocess.getProcessInfo(info);
 }
 
+/// See Subprocess.foregroundProcessName.
+pub fn foregroundProcessName(self: *Exec, out: []u8) usize {
+    return self.subprocess.foregroundProcessName(out);
+}
+
 test "execCommand darwin: shell command" {
-    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (comptime !builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
 
     const testing = std.testing;
     var arena = ArenaAllocator.init(testing.allocator);
@@ -2091,7 +2308,7 @@ test "execCommand darwin: shell command" {
 }
 
 test "execCommand darwin: direct command" {
-    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    if (comptime !builtin.target.os.tag.isDarwin()) return error.SkipZigTest;
 
     const testing = std.testing;
     var arena = ArenaAllocator.init(testing.allocator);
@@ -2118,7 +2335,7 @@ test "execCommand darwin: direct command" {
 }
 
 test "execCommand: shell command, empty passwd" {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const testing = std.testing;
     var arena = ArenaAllocator.init(testing.allocator);
@@ -2144,7 +2361,7 @@ test "execCommand: shell command, empty passwd" {
 }
 
 test "execCommand: shell command, error passwd" {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const testing = std.testing;
     var arena = ArenaAllocator.init(testing.allocator);
@@ -2170,7 +2387,7 @@ test "execCommand: shell command, error passwd" {
 }
 
 test "execCommand: direct command, error passwd" {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const testing = std.testing;
     var arena = ArenaAllocator.init(testing.allocator);
@@ -2196,7 +2413,7 @@ test "execCommand: direct command, error passwd" {
 }
 
 test "execCommand: direct command, config freed" {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const testing = std.testing;
     var arena = ArenaAllocator.init(testing.allocator);
@@ -2228,7 +2445,7 @@ test "execCommand: direct command, config freed" {
 }
 
 test "execCommand windows: bare cmd.exe resolves via COMSPEC" {
-    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .windows) return error.SkipZigTest;
 
     const testing = std.testing;
     var arena = ArenaAllocator.init(testing.allocator);
@@ -2250,7 +2467,7 @@ test "execCommand windows: bare cmd.exe resolves via COMSPEC" {
 }
 
 test "execCommand windows: bare non-cmd shell is passed through" {
-    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .windows) return error.SkipZigTest;
 
     const testing = std.testing;
     var arena = ArenaAllocator.init(testing.allocator);
@@ -2268,7 +2485,7 @@ test "execCommand windows: bare non-cmd shell is passed through" {
 }
 
 test "execCommand windows: shell with args is split on whitespace" {
-    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .windows) return error.SkipZigTest;
 
     const testing = std.testing;
     var arena = ArenaAllocator.init(testing.allocator);
@@ -2287,7 +2504,7 @@ test "execCommand windows: shell with args is split on whitespace" {
 }
 
 test "execCommand windows: direct command is passed through unchanged" {
-    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .windows) return error.SkipZigTest;
 
     const testing = std.testing;
     var arena = ArenaAllocator.init(testing.allocator);
@@ -2306,4 +2523,54 @@ test "execCommand windows: direct command is passed through unchanged" {
     try testing.expectEqual(2, result.len);
     try testing.expectEqualStrings("C:\\tools\\foo.exe", result[0]);
     try testing.expectEqualStrings("arg with spaces", result[1]);
+}
+
+test "init frees the env when it fails" {
+    const testing = std.testing;
+
+    var config = try configpkg.Config.default(testing.allocator);
+    defer config.deinit();
+
+    const Run = struct {
+        fn initWithEnv(alloc: Allocator, cfg: *const configpkg.Config) !void {
+            var env: EnvMap = .init(alloc);
+            {
+                errdefer env.deinit();
+                try env.put("HOME", "/home/ghostty");
+                try env.put("SHELL", "/bin/sh");
+            }
+
+            // The env is not freed here once init has it: the failing
+            // allocator reports it as a leak unless init freed it.
+            var exec = try init(alloc, .{
+                .env = env,
+                .resources_dir = null,
+                .term = "xterm-ghostty",
+                .rt_pre_exec_info = .init(cfg),
+                .rt_post_fork_info = .init(cfg),
+            });
+            exec.deinit();
+        }
+    };
+
+    // Fail each allocation in turn, while building the env and inside init,
+    // as std.testing.checkAllAllocationFailures does. That function cannot
+    // be used directly: init deliberately falls back to a basic shell when
+    // building the command fails, so some runs succeed despite the failure.
+    // Every run must still free all it allocated.
+    const count = count: {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+        try Run.initWithEnv(failing.allocator(), &config);
+        break :count failing.alloc_index;
+    };
+    for (0..count) |fail_index| {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{
+            .fail_index = fail_index,
+        });
+        Run.initWithEnv(failing.allocator(), &config) catch |err| switch (err) {
+            error.OutOfMemory => {},
+            else => return err,
+        };
+        try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
 }

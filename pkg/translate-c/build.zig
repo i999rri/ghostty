@@ -52,7 +52,7 @@ pub const Options = struct {
     target: std.Build.ResolvedTarget,
 
     /// The optimization mode to perform translation as.
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 
     /// Whether or not to link in libc. Generally you want this.
     link_libc: bool = true,
@@ -63,6 +63,11 @@ pub const Options = struct {
     /// These system libraries are always linked against preferred-dynamic with
     /// a fallback to static.
     link_system_libs: []const []const u8 = &.{},
+
+    /// The libraries that you want to link against using `linkLibrary`. These
+    /// will likely be C/C++ libraries compiled with the Zig build system that
+    /// install headers alongside their other artifacts.
+    link_libs: []const *std.Build.Step.Compile = &.{},
 
     /// Any additional include paths. These will be added using `-I` to the
     /// translation process, and made available to the translated code, in the
@@ -81,6 +86,11 @@ pub const Options = struct {
     /// You likely don't need this if you are not building for an Apple
     /// platform.
     link_frameworks: []const []const u8 = &.{},
+
+    /// Whether or not struct fields should be initialized by default. This
+    /// passes the `default-init` flag directly to the translate-c process in
+    /// its literal form (null means no flag added).
+    default_init: ?bool = null,
 
     /// Supply an external libc file. The expected format here is exactly what
     /// you would get if you ran `zig libc` and can be used if the toolchain on
@@ -118,8 +128,7 @@ pub fn addImportToModule(
 ) !void {
     var init_opts = options;
     if (init_opts.source == .includes and init_opts.source.includes.generated_name == null) {
-        init_opts.source.includes.generated_name = try std.fmt.allocPrint(
-            b.allocator,
+        init_opts.source.includes.generated_name = try b.allocator.print(
             "{s}.h",
             .{name},
         );
@@ -136,6 +145,7 @@ pub fn addImportToModule(
 /// `addImportToModule`.
 pub fn init(b: *std.Build, options: Options) !Translator {
     const translated = try initTranslator(b, options);
+    for (options.link_libs) |lib| translated.linkLibrary(lib);
     for (options.include_paths) |path| translated.addIncludePath(path);
     for (options.system_include_paths) |path| translated.addSystemIncludePath(path);
     for (options.link_frameworks) |framework| translated.mod.linkFramework(framework, .{});
@@ -161,6 +171,7 @@ pub fn initTranslator(b: *std.Build, options: Options) !Translator {
         .optimize = options.optimize,
         .link_libc = options.link_libc,
         .link_system_libs = try marshalSystemLibs(b, options.link_system_libs),
+        .default_init = options.default_init,
         .libc_file = switch (options.libc_file) {
             .detect_darwin => if (options.target.result.os.tag.isDarwin()) libc_file: {
                 switch (try apple_sdk.pathsForTarget(this_dep.builder, options.target.result)) {
