@@ -41,7 +41,7 @@ pub const Frame = struct {
 /// The header that precedes `len` payload bytes of the given type.
 pub fn header(kind: Type, len: usize) [header_len]u8 {
     var result: [header_len]u8 = undefined;
-    result[0] = @intFromEnum(kind);
+    result[0] = @backingInt(kind);
     std.mem.writeInt(u16, result[1..3], @intCast(len), .little);
     return result;
 }
@@ -115,7 +115,7 @@ pub const Parser = struct {
         if (avail < header_len + payload_len) return null;
 
         const frame: Frame = .{
-            .kind = @enumFromInt(head[0]),
+            .kind = @fromBackingInt(@intCast(head[0])),
             .payload = self.buf[self.read + header_len ..][0..payload_len],
         };
         self.read += header_len + payload_len;
@@ -174,7 +174,7 @@ test "parser passes unknown types through" {
     const frame = [_]u8{ 200, 2, 0, 0xAA, 0xBB };
     _ = parser.push(&frame);
     const got = parser.next().?;
-    try testing.expectEqual(@as(u8, 200), @intFromEnum(got.kind));
+    try testing.expectEqual(@as(u8, 200), @backingInt(got.kind));
     try testing.expectEqualSlices(u8, &.{ 0xAA, 0xBB }, got.payload);
 }
 

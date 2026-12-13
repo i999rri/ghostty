@@ -459,7 +459,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     const status: u32 = @bitCast(raw_status);
     if (linux.W.IFEXITED(status)) linux.exit(linux.W.EXITSTATUS(status));
     if (linux.W.IFSIGNALED(status)) {
-        const sig: u32 = @intFromEnum(linux.W.TERMSIG(status));
+        const sig: u32 = @backingInt(linux.W.TERMSIG(status));
         linux.exit(@intCast(128 + (sig & 0x7f)));
     }
     linux.exit(1);

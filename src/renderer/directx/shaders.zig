@@ -325,8 +325,8 @@ test "BgImage.Info packed bit layout" {
     const byte: u8 = @bitCast(info);
     // position(4bits) = mc(4), fit(2bits) = cover(1), repeat(1bit) = 0
     // Bit layout: _padding(1) | repeat(1) | fit(2) | position(4)
-    try testing.expectEqual(@as(u4, 4), @intFromEnum(BgImage.Info.Position.mc));
-    try testing.expectEqual(@as(u2, 1), @intFromEnum(BgImage.Info.Fit.cover));
+    try testing.expectEqual(@as(u4, 4), @backingInt(BgImage.Info.Position.mc));
+    try testing.expectEqual(@as(u2, 1), @backingInt(BgImage.Info.Fit.cover));
     // byte = 0b0_0_01_0100 = 0x14
     try testing.expectEqual(@as(u8, 0x14), byte);
 }
