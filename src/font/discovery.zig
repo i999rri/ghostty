@@ -963,6 +963,8 @@ pub const CoreText = struct {
 /// noticeably slower because every candidate has to be opened to
 /// probe its CMap.
 pub const Windows = struct {
+    const freetype = @import("freetype");
+
     lib: Library,
 
     pub fn init(lib: Library) Windows {
@@ -1204,9 +1206,61 @@ pub const Windows = struct {
         if (ft_family) |f| {
             if (std.ascii.eqlIgnoreCase(std.mem.span(f), family)) return true;
         }
-        var buf: [256]u8 = undefined;
-        const sfnt = face.name(&buf) catch "";
-        return sfnt.len > 0 and std.ascii.eqlIgnoreCase(sfnt, family);
+
+        // FreeType keeps one family name, and a font can carry several:
+        // JetBrainsMono Nerd Font Mono names its typographic family
+        // "JetBrainsMono Nerd Font Mono" for en-US and "JetBrainsMono NFM"
+        // for en-GB, and FreeType keeps the last English one. Any family
+        // name the font gives, in any record, is a name it answers to,
+        // as it is for fontconfig and DirectWrite.
+        const count = face.face.getSfntNameCount();
+        for (0..count) |i| {
+            const entry = face.face.getSfntName(i) catch continue;
+            const is_family_name =
+                entry.name_id == freetype.c.TT_NAME_ID_FONT_FAMILY or
+                entry.name_id == freetype.c.TT_NAME_ID_TYPOGRAPHIC_FAMILY;
+            if (!is_family_name) continue;
+
+            // Three UTF-8 bytes per UTF-16 unit at most.
+            var buf: [768]u8 = undefined;
+            const raw = entry.string[0..entry.string_len];
+            const name = nameRecordUtf8(
+                entry.platform_id,
+                entry.encoding_id,
+                raw,
+                &buf,
+            ) orelse continue;
+            if (std.ascii.eqlIgnoreCase(name, family)) return true;
+        }
+        return false;
+    }
+
+    /// A name record's string as UTF-8, or null when it cannot be read.
+    /// Unicode-platform records and Microsoft Unicode records (BMP or
+    /// full repertoire) are UTF-16BE. Macintosh records are taken as
+    /// they are: a family name in Roman encoding is ASCII in practice,
+    /// and one in another script never equals a name typed in UTF-8.
+    fn nameRecordUtf8(
+        platform_id: c_ushort,
+        encoding_id: c_ushort,
+        raw: []const u8,
+        buf: []u8,
+    ) ?[]const u8 {
+        const is_utf16 = switch (platform_id) {
+            freetype.c.TT_PLATFORM_APPLE_UNICODE => true,
+            freetype.c.TT_PLATFORM_MICROSOFT => encoding_id == freetype.c.TT_MS_ID_UNICODE_CS or
+                encoding_id == freetype.c.TT_MS_ID_UCS_4,
+            else => false,
+        };
+        if (!is_utf16) return raw;
+
+        if (raw.len % 2 != 0) return null;
+        var units: [256]u16 = undefined;
+        const count = raw.len / 2;
+        if (count > units.len) return null;
+        for (0..count) |i| units[i] = std.mem.readInt(u16, raw[i * 2 ..][0..2], .big);
+        const len = std.unicode.utf16LeToUtf8(buf, units[0..count]) catch return null;
+        return buf[0..len];
     }
 };
 
@@ -1413,4 +1467,28 @@ test "windows" {
     var face = (try it.next()) orelse return error.TestFontNotFound;
     defer face.deinit();
     try testing.expect(face.hasCodepoint('A', null));
+}
+
+test "windows name records decode UTF-16BE on the Unicode and Microsoft platforms" {
+    if (options.backend != .freetype_windows) return error.SkipZigTest;
+
+    const testing = std.testing;
+    const ft = Windows.freetype.c;
+    var buf: [768]u8 = undefined;
+
+    // "Iosevka NFM" as the name table stores it for Windows en-US.
+    const utf16be = "\x00I\x00o\x00s\x00e\x00v\x00k\x00a\x00 \x00N\x00F\x00M";
+    try testing.expectEqualStrings("Iosevka NFM", Windows.nameRecordUtf8(ft.TT_PLATFORM_MICROSOFT, ft.TT_MS_ID_UNICODE_CS, utf16be, &buf).?);
+    try testing.expectEqualStrings("Iosevka NFM", Windows.nameRecordUtf8(ft.TT_PLATFORM_MICROSOFT, ft.TT_MS_ID_UCS_4, utf16be, &buf).?);
+    try testing.expectEqualStrings("Iosevka NFM", Windows.nameRecordUtf8(ft.TT_PLATFORM_APPLE_UNICODE, 3, utf16be, &buf).?);
+
+    // A Japanese family name, so a non-ASCII font-family can match.
+    const sarasa = "\x66\xf4\x7d\x17\x7b\x49\x5e\x45\x30\xb4\x30\xb7\x30\xc3\x30\xaf";
+    try testing.expectEqualStrings("更紗等幅ゴシック", Windows.nameRecordUtf8(ft.TT_PLATFORM_MICROSOFT, ft.TT_MS_ID_UNICODE_CS, sarasa, &buf).?);
+
+    // Macintosh Roman is read as it is.
+    try testing.expectEqualStrings("Iosevka NFM", Windows.nameRecordUtf8(ft.TT_PLATFORM_MACINTOSH, ft.TT_MAC_ID_ROMAN, "Iosevka NFM", &buf).?);
+
+    // A UTF-16 record of odd length is not a name.
+    try testing.expect(Windows.nameRecordUtf8(ft.TT_PLATFORM_MICROSOFT, ft.TT_MS_ID_UNICODE_CS, "\x00I\x00", &buf) == null);
 }
