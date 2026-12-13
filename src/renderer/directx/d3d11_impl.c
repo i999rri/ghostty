@@ -139,6 +139,14 @@ static void dx_create_backbuffer_rtv(DxDevice* dev) {
 // on renderer thread), so use Interlocked*.
 static volatile LONG g_device_count = 0;
 
+// Milliseconds since `start`, for the dx_destroy trace.
+static double dx_ms_since(LARGE_INTEGER start) {
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    return (double)(now.QuadPart - start.QuadPart) * 1000.0 / (double)freq.QuadPart;
+}
+
 // Whether `device` was created with the debug layer, asked of the
 // device rather than inferred from the build: the layer needs the SDK
 // layers installed, so a build that requests it must say so in its
@@ -677,6 +685,10 @@ void dx_destroy(DxDevice* dev) {
         sprintf(b, "D3D11: device destroying live=%ld this=%p\n", live, (void*)dev);
         OutputDebugStringA(b);
     }
+    uintptr_t dev_id = (uintptr_t)dev;
+    LARGE_INTEGER t_start;
+    QueryPerformanceCounter(&t_start);
+    double t_swap_chain = 0, t_drain = 0;
 
     // Step 1: unbind the backbuffer's RTV from the context. Without this,
     // the context retains a reference to the backbuffer and Release on the
@@ -695,6 +707,7 @@ void dx_destroy(DxDevice* dev) {
         IDXGISwapChain_Release(dev->swap_chain);
         dev->swap_chain = NULL;
     }
+    t_swap_chain = dx_ms_since(t_start);
 
     // Step 3: ClearState + Flush AFTER releasing the swap chain to force
     // D3D11's deferred destruction queue to actually run. Without this,
@@ -720,6 +733,7 @@ void dx_destroy(DxDevice* dev) {
             ID3D11Query_Release(query);
         }
     }
+    t_drain = dx_ms_since(t_start);
 
     // Step 4: release the rest. The pipelines were unbound by the
     // ClearState above.
@@ -737,6 +751,14 @@ void dx_destroy(DxDevice* dev) {
     if (dev->context) ID3D11DeviceContext_Release(dev->context);
     if (dev->device) ID3D11Device_Release(dev->device);
     free(dev);
+
+    {
+        double t_total = dx_ms_since(t_start);
+        char b[200];
+        sprintf(b, "D3D11: device destroyed this=%p total=%.1fms swap_chain=%.1fms drain=%.1fms release=%.1fms\n",
+                (void*)dev_id, t_total, t_swap_chain, t_drain - t_swap_chain, t_total - t_drain);
+        OutputDebugStringA(b);
+    }
 }
 
 void dx_resize(DxDevice* dev, uint32_t width, uint32_t height) {
