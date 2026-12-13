@@ -23,6 +23,9 @@ DxDevice* dx_create_from_swap_chain(void* d3d_device, void* swap_chain, uint32_t
 // ISwapChainPanelNative2::SetSwapChainHandle on the UI thread.
 // Surface handle ownership: the caller still owns it; we don't CloseHandle.
 DxDevice* dx_create_for_composition_surface(void* surface_handle, uint32_t width, uint32_t height);
+// Destroy the device, its swap chain and every pipeline cached on it.
+// Call it on the render thread that created the device, after the
+// renderer has released its buffers and textures.
 void dx_destroy(DxDevice* dev);
 
 // Swap chain
@@ -118,10 +121,6 @@ DxPipeline* dx_create_image_pipeline(DxDevice* dev, const void* vs_bytecode, uin
                                       const void* ps_bytecode, uint32_t ps_size);
 DxPipeline* dx_create_cell_text_pipeline(DxDevice* dev, const void* vs_bytecode, uint32_t vs_size,
                                           const void* ps_bytecode, uint32_t ps_size);
-
-// Per-device window resize notification (thread-safe, called from main thread)
-void dx_set_window_size(DxDevice* dev, uint32_t width, uint32_t height);
-void dx_get_window_size(DxDevice* dev, uint32_t* width, uint32_t* height);
 
 // DirectComposition visibility control (safe to call while renderer is active)
 void dx_set_visible(DxDevice* dev, bool visible);

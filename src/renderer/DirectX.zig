@@ -49,18 +49,20 @@ pub fn setVisible(self: *DirectX, visible: bool) void {
 
 /// Returns the IDXGISwapChain1* for SwapChainPanel integration.
 /// Returns null if no device exists. Caller does NOT own the reference.
+/// The device lives only while the render thread runs, so the pointer
+/// is not valid once the surface starts closing.
 pub fn getSwapChain(self: *DirectX) ?*anyopaque {
     const dev = self.presentation.device orelse return null;
     return dx.dx_get_swap_chain(dev);
 }
 
-/// Called from the apprt updateSize path (main thread) to update the
-/// device's window size synchronously. This avoids the renderer thread
-/// needing to do a cross-thread GetClientRect on the HWND.
-/// Writes an atomic field; safe from any thread.
+/// Called from the apprt updateSize path (main thread) to publish the
+/// window size synchronously. This avoids the renderer thread needing
+/// to do a cross-thread GetClientRect on the HWND. It writes only the
+/// presentation's atomic, never the D3D11 device, because the device
+/// is created and destroyed on the render thread. Safe from any thread.
 pub fn notifyResize(self: *DirectX, w: u32, h: u32) void {
-    const dev = self.presentation.device orelse return;
-    dx.dx_set_window_size(dev, w, h);
+    self.presentation.storeWindowSize(w, h);
 }
 
 /// Use a native Windows render loop instead of xev.
@@ -103,9 +105,17 @@ presentation: *Presentation = undefined,
 
 /// HELP NAMING: see the comment on the `presentation` field above.
 const Presentation = struct {
-    /// The active D3D11 device for this surface, or null until
-    /// `threadEnter` has run on the renderer thread.
+    /// The active D3D11 device for this surface. The render thread
+    /// creates it in `threadEnter` and destroys it in `threadExit`, so
+    /// it is null before the thread starts and after it ends.
     device: ?*dx.DxDevice = null,
+
+    /// The window size in pixels, packed as `width << 32 | height`,
+    /// or 0 if unknown. Written by the main thread (`notifyResize`)
+    /// and read by the render thread (`surfaceSize`). It lives here
+    /// rather than on the device so the main thread never touches a
+    /// device the render thread may be destroying.
+    window_size: std.atomic.Value(u64) = .init(0),
 
     /// "First present completed" callback. Fired exactly once:
     /// either after the renderer's first real `dx_present`
@@ -140,6 +150,19 @@ const Presentation = struct {
     /// skips drawing (no-redraw, zero surface size, synchronized
     /// output). Renderer-thread only.
     frame_drawn: bool = false,
+
+    fn storeWindowSize(self: *Presentation, w: u32, h: u32) void {
+        self.window_size.store(packWindowSize(w, h), .release);
+    }
+
+    fn loadWindowSize(self: *const Presentation) struct { u32, u32 } {
+        const v = self.window_size.load(.acquire);
+        return .{ @truncate(v >> 32), @truncate(v) };
+    }
+
+    fn packWindowSize(w: u32, h: u32) u64 {
+        return (@as(u64, w) << 32) | h;
+    }
 };
 
 pub fn init(
@@ -171,8 +194,12 @@ pub fn deinit(self: *DirectX) void {
             cb(self.presentation.ready_userdata);
         }
     }
+    // The render thread destroys the device in threadExit. A device
+    // that is still here means threadExit never ran; the render thread
+    // has been joined by now, so destroying it here is still serialized.
     if (self.presentation.device) |dev| {
-        // dx_destroy also frees the pipelines compiled against the device.
+        log.warn("D3D11 device outlived the render thread, destroying it on deinit", .{});
+        self.presentation.device = null;
         dx.dx_destroy(dev);
     }
     self.alloc.destroy(self.presentation);
@@ -186,15 +213,9 @@ pub fn threadEnter(self: *const DirectX, surface: *apprt.Surface) !void {
     // `presentation` pointer into heap memory, so the renderer's
     // `*const DirectX` contract holds without `@constCast`.
 
-    // If a device already exists, this call is from Surface.deinit on the
-    // UI thread ("become the active rendering thread again") purely to
-    // satisfy the lifecycle contract — Buffer/Texture/Sampler read their
-    // device from `self.presentation.device` directly, so no thread-local
-    // fixup is needed. Mirror OpenGL.zig's wglMakeCurrent semantics —
-    // attach to the existing device, no D3D churn. Without this short-
-    // circuit, every tab close would waste one D3D11CreateDevice +
-    // dx_destroy pair (driver alloc/free at 2x the rate it would
-    // otherwise be), which crashes NVIDIA's user-mode driver under stress.
+    // threadEnter runs once per render thread, and threadExit destroys
+    // the device, so a device here means a second threadEnter without a
+    // threadExit. Keep the device rather than leak it.
     if (self.presentation.device != null) return;
 
     const hwnd: ?*anyopaque = @ptrCast(surface.platform.windows.hwnd);
@@ -236,7 +257,15 @@ pub fn threadEnter(self: *const DirectX, surface: *apprt.Surface) !void {
         dx.dx_create(hwnd, w, h);
     if (dev == null) return;
     self.presentation.device = dev;
-    dx.dx_set_window_size(dev, w, h);
+
+    // Seed the window size unless the main thread already published a
+    // newer one through notifyResize before this thread started.
+    _ = self.presentation.window_size.cmpxchgStrong(
+        0,
+        Presentation.packWindowSize(w, h),
+        .acq_rel,
+        .acquire,
+    );
 
     // Composition-surface path: stash the host's "ready" callback so we
     // can fire it once the renderer has actually presented its first
@@ -272,8 +301,21 @@ fn fireSwapChainChanged(self: *const DirectX) void {
     cb(sc, self.presentation.swap_chain_changed_userdata);
 }
 
+/// Destroy the D3D11 device on the render thread that created it.
+///
+/// `generic.Renderer.threadExit` has already released the swap chain
+/// frames (buffers, textures, render targets) and the shaders on this
+/// thread before calling us, so the device is the last GPU object
+/// left. Destroying it here keeps every call on the
+/// D3D11_CREATE_DEVICE_SINGLETHREADED device on one thread, and keeps
+/// dx_destroy's wait for the GPU to drain off the main thread.
 pub fn threadExit(self: *const DirectX) void {
-    _ = self;
+    if (comptime builtin.os.tag != .windows) return;
+    const dev = self.presentation.device orelse return;
+    self.presentation.device = null;
+
+    // dx_destroy also frees the pipelines compiled against the device.
+    dx.dx_destroy(dev);
 }
 
 /// Called by `generic.Renderer.setFontGrid` whenever the font / DPI
@@ -339,11 +381,9 @@ pub fn drawFrameEnd(self: *DirectX) void {
 pub fn surfaceSize(self: *const DirectX) !struct { width: u32, height: u32 } {
     const dev = self.presentation.device orelse return .{ .width = 960, .height = 640 };
 
-    // Read window size set by main thread (WM_SIZE → dx_notify_resize).
+    // Read window size set by main thread (WM_SIZE → notifyResize).
     // Cannot call GetClientRect from renderer thread (cross-thread deadlock).
-    var ww: u32 = 0;
-    var wh: u32 = 0;
-    dx.dx_get_window_size(dev, &ww, &wh);
+    const ww: u32, const wh: u32 = self.presentation.loadWindowSize();
     if (ww > 0 and wh > 0) {
         var bbw: u32 = 0;
         var bbh: u32 = 0;

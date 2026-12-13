@@ -112,10 +112,6 @@ struct DxDevice {
     HWND hwnd;
     uint32_t bb_width;
     uint32_t bb_height;
-    // Per-device window size (set by main thread via dx_set_window_size,
-    // read by renderer thread). Volatile for cross-thread visibility.
-    volatile uint32_t window_width;
-    volatile uint32_t window_height;
     // Frame latency waitable object handle (NULL if not used).
     // Owned by the swap chain — do NOT CloseHandle on this.
     HANDLE frame_latency_waitable;
@@ -1238,25 +1234,6 @@ DxPipeline* dx_create_cell_text_pipeline(DxDevice* dev, const void* vs_bytecode,
 
     return dx_create_pipeline(dev, vs_bytecode, vs_size, ps_bytecode, ps_size,
                               layout, sizeof(layout) / sizeof(layout[0]));
-}
-
-// --- Window resize notification ---
-
-void dx_set_window_size(DxDevice* dev, uint32_t width, uint32_t height) {
-    if (dev) {
-        dev->window_width = width;
-        dev->window_height = height;
-    }
-}
-
-void dx_get_window_size(DxDevice* dev, uint32_t* width, uint32_t* height) {
-    if (dev) {
-        *width = dev->window_width;
-        *height = dev->window_height;
-    } else {
-        *width = 0;
-        *height = 0;
-    }
 }
 
 // --- DirectComposition visibility ---
