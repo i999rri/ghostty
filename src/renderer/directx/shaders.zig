@@ -28,7 +28,7 @@ const cso_bg_image_ps = @embedFile("../shaders/hlsl/compiled/bg_image_ps.cso");
 
 // GPU data types (must match HLSL constant buffer layouts)
 pub const Uniforms = extern struct {
-    projection_matrix: math.Mat align(16),
+    projection_matrix: [4][4]f32 align(16),
     screen_size: [2]f32 align(8),
     cell_size: [2]f32 align(8),
     grid_size: [2]u16 align(4),

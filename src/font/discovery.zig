@@ -1340,7 +1340,7 @@ pub const Windows = struct {
 
             var fuzzy: u8 = std.math.cast(u8, style_name.len) orelse std.math.maxInt(u8);
             for (desired) |s| {
-                if (std.ascii.indexOfIgnoreCase(style_name, s) != null) {
+                if (std.ascii.findIgnoreCase(style_name, s) != null) {
                     fuzzy -|= std.math.cast(u8, s.len) orelse std.math.maxInt(u8);
                 }
             }

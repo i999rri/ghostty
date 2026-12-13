@@ -180,10 +180,11 @@ fn logFn(
         const prefix = if (scope == .default) ": " else "(" ++ @tagName(scope) ++ "): ";
         const level_txt = comptime level.asText();
         var buf: [1024]u8 = undefined;
-        const formatted = std.fmt.bufPrintZ(
+        const formatted = std.mem.printSentinel(
             &buf,
             level_txt ++ prefix ++ format ++ "\n",
             args,
+            0,
         ) catch break :windows;
         W.OutputDebugStringA(formatted.ptr);
     }

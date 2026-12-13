@@ -930,7 +930,7 @@ const Subprocess = struct {
         //
         // All arena allocations must finish before the struct literal
         // below: `.arena = arena` copies the arena by value, snapshotting
-        // its position, and any dupeZ evaluated as a sibling field would
+        // its position, and any dupe evaluated as a sibling field would
         // be lost from that copy — later start() allocations would then
         // reuse and clobber those bytes. Hoisting them here keeps the
         // copied arena's position past every allocation.
@@ -938,7 +938,7 @@ const Subprocess = struct {
             if (!cfg.wsl_bridge or args.len == 0 or !wsl.isCommand(args[0])) break :bridge null;
             break :bridge .{
                 .wsl_argv = args,
-                .term = try alloc.dupeZ(u8, cfg.term),
+                .term = try alloc.dupeSentinel(u8, cfg.term, 0),
             };
         } else null;
 

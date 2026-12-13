@@ -501,7 +501,7 @@ pub fn add(
         // all, so it must not slip into a release. NDEBUG follows the
         // usual C rule and is unrelated to the layer.
         const d3d11_flags: []const []const u8 = flags: {
-            const release = optimize != .Debug;
+            const release = optimize != .debug;
             const layer = self.config.directx_debug_layer;
             if (release and layer) break :flags &.{ "-DNDEBUG", "-DGHOSTTY_D3D_DEBUG" };
             if (release) break :flags &.{"-DNDEBUG"};
