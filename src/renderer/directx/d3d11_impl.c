@@ -122,6 +122,8 @@ struct DxDevice {
     // Guard against double-waiting on the auto-reset event.
     // Set true after Present, cleared after wait.
     volatile bool wait_for_presentation;
+    // Pipelines compiled against this device (see dx_cache_pipeline).
+    DxPipeline* pipelines[DX_MAX_PIPELINES];
 };
 
 static void dx_create_backbuffer_rtv(DxDevice* dev) {
@@ -659,7 +661,12 @@ void dx_destroy(DxDevice* dev) {
         }
     }
 
-    // Step 4: release the rest.
+    // Step 4: release the rest. The pipelines were unbound by the
+    // ClearState above.
+    for (int i = 0; i < DX_MAX_PIPELINES; i++) {
+        dx_destroy_pipeline(dev->pipelines[i]);
+        dev->pipelines[i] = NULL;
+    }
     if (dev->dcomp_visual) IDCompositionVisual_Release(dev->dcomp_visual);
     if (dev->dcomp_target) IDCompositionTarget_Release(dev->dcomp_target);
     if (dev->dcomp_device) IDCompositionDevice_Release(dev->dcomp_device);
@@ -1086,6 +1093,19 @@ void dx_bind_pipeline(DxDevice* dev, DxPipeline* pipe) {
     if (dev->default_sampler) {
         ID3D11DeviceContext_PSSetSamplers(dev->context, 0, 1, &dev->default_sampler);
     }
+}
+
+DxPipeline* dx_cached_pipeline(DxDevice* dev, uint32_t id) {
+    if (!dev || id >= DX_MAX_PIPELINES) return NULL;
+    return dev->pipelines[id];
+}
+
+void dx_cache_pipeline(DxDevice* dev, uint32_t id, DxPipeline* pipe) {
+    if (!dev || id >= DX_MAX_PIPELINES) return;
+    if (dev->pipelines[id] && dev->pipelines[id] != pipe) {
+        dx_destroy_pipeline(dev->pipelines[id]);
+    }
+    dev->pipelines[id] = pipe;
 }
 
 // --- Render Target ---

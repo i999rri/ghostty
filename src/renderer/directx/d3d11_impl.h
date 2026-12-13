@@ -83,6 +83,13 @@ DxPipeline* dx_create_pipeline(DxDevice* dev, const void* vs_bytecode, uint32_t 
 void dx_destroy_pipeline(DxPipeline* pipe);
 void dx_bind_pipeline(DxDevice* dev, DxPipeline* pipe);
 
+// Per-device pipeline cache, indexed by the pipeline's source id. A
+// pipeline's shaders belong to the device that compiled them, so the
+// device owns its pipelines and dx_destroy frees them with it.
+#define DX_MAX_PIPELINES 16
+DxPipeline* dx_cached_pipeline(DxDevice* dev, uint32_t id);
+void dx_cache_pipeline(DxDevice* dev, uint32_t id, DxPipeline* pipe);
+
 // Draw
 void dx_draw(DxDevice* dev, uint32_t vertex_count, uint32_t start, uint32_t topology);
 void dx_draw_instanced(DxDevice* dev, uint32_t vertex_count, uint32_t instance_count, uint32_t start_vertex, uint32_t start_instance, uint32_t topology);
