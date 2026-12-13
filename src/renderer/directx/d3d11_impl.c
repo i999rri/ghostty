@@ -6,10 +6,12 @@
 #define INITGUID
 #include <windows.h>
 #include <stdio.h>
+#include <string.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
 #include <dxgi1_3.h>
+#include <dxgi1_4.h>
 // dcomp.h is C++-only; declare the minimal DirectComposition interfaces in C.
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -112,16 +114,14 @@ struct DxDevice {
     HWND hwnd;
     uint32_t bb_width;
     uint32_t bb_height;
-    // Per-device window size (set by main thread via dx_set_window_size,
-    // read by renderer thread). Volatile for cross-thread visibility.
-    volatile uint32_t window_width;
-    volatile uint32_t window_height;
     // Frame latency waitable object handle (NULL if not used).
     // Owned by the swap chain — do NOT CloseHandle on this.
     HANDLE frame_latency_waitable;
     // Guard against double-waiting on the auto-reset event.
     // Set true after Present, cleared after wait.
     volatile bool wait_for_presentation;
+    // Pipelines compiled against this device (see dx_cache_pipeline).
+    DxPipeline* pipelines[DX_MAX_PIPELINES];
 };
 
 static void dx_create_backbuffer_rtv(DxDevice* dev) {
@@ -138,6 +138,14 @@ static void dx_create_backbuffer_rtv(DxDevice* dev) {
 // tab create/destroy cycles. Cross-thread (creators run on UI thread, destroyer
 // on renderer thread), so use Interlocked*.
 static volatile LONG g_device_count = 0;
+
+// Milliseconds since `start`, for the dx_destroy trace.
+static double dx_ms_since(LARGE_INTEGER start) {
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    return (double)(now.QuadPart - start.QuadPart) * 1000.0 / (double)freq.QuadPart;
+}
 
 // Whether `device` was created with the debug layer, asked of the
 // device rather than inferred from the build: the layer needs the SDK
@@ -167,7 +175,57 @@ static HRESULT dx_create_device(IDXGIAdapter* adapter, D3D_DRIVER_TYPE driver_ty
     return hr;
 }
 
-DxDevice* dx_create(void* hwnd, uint32_t width, uint32_t height) {
+bool dx_query_default_adapter(DxAdapter* out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+
+    IDXGIFactory1* factory = NULL;
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void**)&factory)) || !factory) return false;
+    IDXGIAdapter1* adapter = NULL;
+    HRESULT hr = IDXGIFactory1_EnumAdapters1(factory, 0, &adapter);
+    IDXGIFactory1_Release(factory);
+    if (FAILED(hr) || !adapter) return false;
+
+    DXGI_ADAPTER_DESC1 desc;
+    hr = IDXGIAdapter1_GetDesc1(adapter, &desc);
+    IDXGIAdapter1_Release(adapter);
+    if (FAILED(hr)) return false;
+
+    out->luid_low = desc.AdapterLuid.LowPart;
+    out->luid_high = desc.AdapterLuid.HighPart;
+    out->vendor_id = desc.VendorId;
+    out->device_id = desc.DeviceId;
+    out->dedicated_video_memory = desc.DedicatedVideoMemory;
+    WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, out->description,
+                        (int)sizeof(out->description), NULL, NULL);
+    out->description[sizeof(out->description) - 1] = '\0';
+    return true;
+}
+
+// Open the adapter `want` names from `factory`. Falls back to the
+// default adapter when `want` is NULL or the adapter is gone, so a
+// changed GPU setup still gets a device. Returns NULL only when DXGI
+// has no adapter at all.
+static IDXGIAdapter* dx_open_adapter(IDXGIFactory2* factory, const DxAdapter* want) {
+    IDXGIAdapter* adapter = NULL;
+    if (want) {
+        IDXGIFactory4* factory4 = NULL;
+        if (SUCCEEDED(IDXGIFactory2_QueryInterface(factory, &IID_IDXGIFactory4, (void**)&factory4)) && factory4) {
+            LUID luid = { want->luid_low, want->luid_high };
+            if (FAILED(IDXGIFactory4_EnumAdapterByLuid(factory4, luid, &IID_IDXGIAdapter, (void**)&adapter))) {
+                adapter = NULL;
+            }
+            IDXGIFactory4_Release(factory4);
+        }
+        if (!adapter) {
+            OutputDebugStringA("D3D11: chosen adapter not found, using the default adapter\n");
+        }
+    }
+    if (!adapter) IDXGIFactory2_EnumAdapters(factory, 0, &adapter);
+    return adapter;
+}
+
+DxDevice* dx_create(void* hwnd, const DxAdapter* want_adapter, uint32_t width, uint32_t height) {
     DxDevice* dev = (DxDevice*)calloc(1, sizeof(DxDevice));
     if (!dev) return NULL;
     dev->hwnd = (HWND)hwnd;
@@ -178,7 +236,19 @@ DxDevice* dx_create(void* hwnd, uint32_t width, uint32_t height) {
 #endif
 
     // Create device first (without swap chain)
-    HRESULT hr = dx_create_device(NULL, D3D_DRIVER_TYPE_HARDWARE, flags, dev);
+    HRESULT hr;
+    {
+        IDXGIFactory2* pick_factory = NULL;
+        IDXGIAdapter* pick_adapter = NULL;
+        if (SUCCEEDED(CreateDXGIFactory2(0, &IID_IDXGIFactory2, (void**)&pick_factory)) && pick_factory) {
+            pick_adapter = dx_open_adapter(pick_factory, want_adapter);
+        }
+        hr = dx_create_device(pick_adapter,
+                              pick_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+                              flags, dev);
+        if (pick_adapter) IDXGIAdapter_Release(pick_adapter);
+        if (pick_factory) IDXGIFactory2_Release(pick_factory);
+    }
 
     if (FAILED(hr)) {
         OutputDebugStringA("D3D11: CreateDevice FAILED\n");
@@ -438,14 +508,15 @@ DxDevice* dx_create_from_swap_chain(void* d3d_device, void* swap_chain_ptr, uint
 // inside the renderer thread, paired with a swap chain bound to a DComp
 // surface handle. The surface handle was created by the host C++ code and
 // already attached to the SwapChainPanel via SetSwapChainHandle.
-DxDevice* dx_create_for_composition_surface(void* surface_handle_ptr, uint32_t width, uint32_t height) {
+DxDevice* dx_create_for_composition_surface(void* surface_handle_ptr, const DxAdapter* want_adapter,
+                                            uint32_t width, uint32_t height) {
     if (!surface_handle_ptr) return NULL;
     HANDLE surface_handle = (HANDLE)surface_handle_ptr;
 
     DxDevice* dev = (DxDevice*)calloc(1, sizeof(DxDevice));
     if (!dev) return NULL;
 
-    // Pick the default adapter via DXGI factory.
+    // Open the app's adapter via a DXGI factory.
     IDXGIFactory2* factory = NULL;
     HRESULT hr = CreateDXGIFactory2(0, &IID_IDXGIFactory2, (void**)&factory);
     if (FAILED(hr) || !factory) {
@@ -453,8 +524,7 @@ DxDevice* dx_create_for_composition_surface(void* surface_handle_ptr, uint32_t w
         free(dev);
         return NULL;
     }
-    IDXGIAdapter* adapter = NULL;
-    IDXGIFactory2_EnumAdapters(factory, 0, &adapter);
+    IDXGIAdapter* adapter = dx_open_adapter(factory, want_adapter);
 
     // BGRA_SUPPORT is required so the swap chain can present BGRA8 to the
     // composition surface. SINGLETHREADED matches Windows Terminal AtlasEngine.
@@ -615,6 +685,10 @@ void dx_destroy(DxDevice* dev) {
         sprintf(b, "D3D11: device destroying live=%ld this=%p\n", live, (void*)dev);
         OutputDebugStringA(b);
     }
+    uintptr_t dev_id = (uintptr_t)dev;
+    LARGE_INTEGER t_start;
+    QueryPerformanceCounter(&t_start);
+    double t_swap_chain = 0;
 
     // Step 1: unbind the backbuffer's RTV from the context. Without this,
     // the context retains a reference to the backbuffer and Release on the
@@ -633,33 +707,31 @@ void dx_destroy(DxDevice* dev) {
         IDXGISwapChain_Release(dev->swap_chain);
         dev->swap_chain = NULL;
     }
+    t_swap_chain = dx_ms_since(t_start);
 
     // Step 3: ClearState + Flush AFTER releasing the swap chain to force
     // D3D11's deferred destruction queue to actually run. Without this,
     // the next CreateSwapChainForCompositionSurfaceHandle on a sibling
-    // composition surface fails with DXGI ERROR #297. Then GPU sync via
-    // a query event so any in-flight work fully drains.
-    if (dev->context && dev->device) {
+    // composition surface fails with DXGI ERROR #297.
+    //
+    // We do not wait for the GPU to go idle. Releasing the device below
+    // already tears down everything it owns, and the driver keeps any
+    // resource the GPU still uses alive until it is done. The wait used
+    // to poll with Sleep(1), which rounds up to the 15.6 ms timer tick,
+    // and it ran inside the render thread join that the host's
+    // ghostty_surface_free blocks on.
+    if (dev->context) {
         ID3D11DeviceContext_ClearState(dev->context);
         ID3D11DeviceContext_Flush(dev->context);
-
-        ID3D11Query* query = NULL;
-        D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0 };
-        if (SUCCEEDED(ID3D11Device_CreateQuery(dev->device, &qd, &query)) && query) {
-            ID3D11DeviceContext_End(dev->context, (ID3D11Asynchronous*)query);
-            BOOL done = FALSE;
-            for (int i = 0; i < 1000 && !done; i++) {
-                if (ID3D11DeviceContext_GetData(dev->context, (ID3D11Asynchronous*)query,
-                                                 &done, sizeof(done), 0) == S_OK && done) {
-                    break;
-                }
-                Sleep(1);
-            }
-            ID3D11Query_Release(query);
-        }
     }
+    double t_flush = dx_ms_since(t_start);
 
-    // Step 4: release the rest.
+    // Step 4: release the rest. The pipelines were unbound by the
+    // ClearState above.
+    for (int i = 0; i < DX_MAX_PIPELINES; i++) {
+        dx_destroy_pipeline(dev->pipelines[i]);
+        dev->pipelines[i] = NULL;
+    }
     if (dev->dcomp_visual) IDCompositionVisual_Release(dev->dcomp_visual);
     if (dev->dcomp_target) IDCompositionTarget_Release(dev->dcomp_target);
     if (dev->dcomp_device) IDCompositionDevice_Release(dev->dcomp_device);
@@ -670,6 +742,14 @@ void dx_destroy(DxDevice* dev) {
     if (dev->context) ID3D11DeviceContext_Release(dev->context);
     if (dev->device) ID3D11Device_Release(dev->device);
     free(dev);
+
+    {
+        double t_total = dx_ms_since(t_start);
+        char b[200];
+        sprintf(b, "D3D11: device destroyed this=%p total=%.1fms swap_chain=%.1fms flush=%.1fms release=%.1fms\n",
+                (void*)dev_id, t_total, t_swap_chain, t_flush - t_swap_chain, t_total - t_flush);
+        OutputDebugStringA(b);
+    }
 }
 
 void dx_resize(DxDevice* dev, uint32_t width, uint32_t height) {
@@ -1088,6 +1168,19 @@ void dx_bind_pipeline(DxDevice* dev, DxPipeline* pipe) {
     }
 }
 
+DxPipeline* dx_cached_pipeline(DxDevice* dev, uint32_t id) {
+    if (!dev || id >= DX_MAX_PIPELINES) return NULL;
+    return dev->pipelines[id];
+}
+
+void dx_cache_pipeline(DxDevice* dev, uint32_t id, DxPipeline* pipe) {
+    if (!dev || id >= DX_MAX_PIPELINES) return;
+    if (dev->pipelines[id] && dev->pipelines[id] != pipe) {
+        dx_destroy_pipeline(dev->pipelines[id]);
+    }
+    dev->pipelines[id] = pipe;
+}
+
 // --- Render Target ---
 
 struct DxRenderTarget {
@@ -1218,25 +1311,6 @@ DxPipeline* dx_create_cell_text_pipeline(DxDevice* dev, const void* vs_bytecode,
 
     return dx_create_pipeline(dev, vs_bytecode, vs_size, ps_bytecode, ps_size,
                               layout, sizeof(layout) / sizeof(layout[0]));
-}
-
-// --- Window resize notification ---
-
-void dx_set_window_size(DxDevice* dev, uint32_t width, uint32_t height) {
-    if (dev) {
-        dev->window_width = width;
-        dev->window_height = height;
-    }
-}
-
-void dx_get_window_size(DxDevice* dev, uint32_t* width, uint32_t* height) {
-    if (dev) {
-        *width = dev->window_width;
-        *height = dev->window_height;
-    } else {
-        *width = 0;
-        *height = 0;
-    }
 }
 
 // --- DirectComposition visibility ---

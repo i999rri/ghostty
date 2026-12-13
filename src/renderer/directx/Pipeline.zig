@@ -40,29 +40,21 @@ const SourceEntry = struct {
 var sources: [MAX_SOURCES]SourceEntry = @splat(.{});
 var next_id: u8 = 1;
 
-// --- Per-device handle cache ---
-// Each source ID can have a compiled pipeline on multiple devices.
-// We store (device, handle) pairs so different surfaces (different devices)
-// each get their own pipeline object without conflicting.
+// --- Pipeline handles ---
+// Each device owns the pipelines compiled against it (see
+// dx_cached_pipeline in d3d11_impl.h), so a handle can never outlive its
+// device and there is no limit on how many surfaces exist at once.
 //
-// All access to `sources`, `next_id`, `device_handles`, and `blob_cache`
-// must be guarded by `pipeline_mutex` — every renderer thread (one per
-// surface) hits these arrays concurrently for getHandle/storeSource and
-// during teardown for invalidateDevice. Without the mutex, two renderers
-// racing on the same free slot would each create a pipeline and only one
-// would be cached (the other leaks), and a teardown can clear a slot
-// mid-scan in another thread's getHandle.
+// `sources`, `next_id` and `blob_cache` are shared by every renderer
+// thread (one per surface), so all access to them must hold
+// `pipeline_mutex`. The per-device cache needs no lock because only the
+// device's own render thread touches it.
 
-const MAX_DEVICES = 8;
-
-const DeviceHandle = struct {
-    device: ?*dx.DxDevice = null,
-    handle: ?*dx.DxPipeline = null,
-};
+comptime {
+    if (MAX_SOURCES != dx.DX_MAX_PIPELINES) @compileError("MAX_SOURCES must match DX_MAX_PIPELINES");
+}
 
 var pipeline_mutex: std.Io.Mutex = .init;
-
-var device_handles: [MAX_SOURCES][MAX_DEVICES]DeviceHandle = @splat(@splat(.{}));
 
 // --- Compiled shader blob cache (device-independent) ---
 // D3DCompile output is the same regardless of device, so we cache it
@@ -127,69 +119,38 @@ pub fn storeSource(self: *Self, vs_source: []const u8, ps_source: []const u8) vo
     };
 }
 
-/// Get or create pipeline for the given device. Pipelines are cached
-/// per (source_id, device) pair so multiple surfaces work correctly.
+/// Get or create the pipeline for the given device. The device caches
+/// it and destroys it in dx_destroy.
 pub fn getHandle(self: Self, device: ?*dx.DxDevice) ?*dx.DxPipeline {
     if (self.id == 0 or self.id >= MAX_SOURCES) return null;
-    if (device == null) return null;
+    const dev = device orelse return null;
 
-    pipeline_mutex.lockUncancelable(global.io());
-    defer pipeline_mutex.unlock(global.io());
-
-    // Look up existing handle for this device.
-    const slots = &device_handles[self.id];
-    var free_slot: ?usize = null;
-    for (slots, 0..) |*slot, idx| {
-        if (slot.device == device) return slot.handle;
-        if (free_slot == null and slot.device == null) free_slot = idx;
-    }
+    if (dx.dx_cached_pipeline(dev, self.id)) |h| return h;
 
     // Use precompiled shader blobs (CSO). No runtime D3DCompile.
-    const cache = &blob_cache[self.id];
+    const cache: BlobCache = cache: {
+        pipeline_mutex.lockUncancelable(global.io());
+        defer pipeline_mutex.unlock(global.io());
+        break :cache blob_cache[self.id];
+    };
     const vs_bytecode = cache.vs_bytecode orelse return null;
     const vs_size = cache.vs_size;
     const ps_bytecode = cache.ps_bytecode orelse return null;
     const ps_size = cache.ps_size;
 
     const h = switch (self.layout_type) {
-        .cell_text => dx.dx_create_cell_text_pipeline(device, @ptrCast(@constCast(vs_bytecode)), vs_size, @ptrCast(@constCast(ps_bytecode)), ps_size),
-        .bg_image => dx.dx_create_bg_image_pipeline(device, @ptrCast(@constCast(vs_bytecode)), vs_size, @ptrCast(@constCast(ps_bytecode)), ps_size),
-        .image => dx.dx_create_image_pipeline(device, @ptrCast(@constCast(vs_bytecode)), vs_size, @ptrCast(@constCast(ps_bytecode)), ps_size),
-        .none => dx.dx_create_pipeline(device, @ptrCast(@constCast(vs_bytecode)), vs_size, @ptrCast(@constCast(ps_bytecode)), ps_size, null, 0),
+        .cell_text => dx.dx_create_cell_text_pipeline(dev, @ptrCast(@constCast(vs_bytecode)), vs_size, @ptrCast(@constCast(ps_bytecode)), ps_size),
+        .bg_image => dx.dx_create_bg_image_pipeline(dev, @ptrCast(@constCast(vs_bytecode)), vs_size, @ptrCast(@constCast(ps_bytecode)), ps_size),
+        .image => dx.dx_create_image_pipeline(dev, @ptrCast(@constCast(vs_bytecode)), vs_size, @ptrCast(@constCast(ps_bytecode)), ps_size),
+        .none => dx.dx_create_pipeline(dev, @ptrCast(@constCast(vs_bytecode)), vs_size, @ptrCast(@constCast(ps_bytecode)), ps_size, null, 0),
     };
-
-    // Cache for this device.
-    if (free_slot) |slot_idx| {
-        slots[slot_idx] = .{ .device = device, .handle = h };
-    }
+    dx.dx_cache_pipeline(dev, self.id, h);
     return h;
 }
 
 pub fn deinit(self: *const Self) void {
-    // No-op: the pipeline cache is keyed by device, not by Pipeline
-    // instance, so cleanup happens in invalidateDevice() driven from
-    // DirectX.deinit (one call per dying device). Leaving this method
-    // in place so Shaders.deinit can still call it generically across
-    // backends.
+    // No-op: the device owns the pipelines compiled against it and
+    // frees them in dx_destroy. Shaders.deinit still calls this
+    // generically across backends.
     _ = self;
-}
-
-/// Drop every cached pipeline created against `device` and free their
-/// underlying D3D11 shader objects. Called from DirectX.deinit just
-/// before the device itself is destroyed, so any future device that
-/// ends up with the same heap address can never see a stale handle
-/// from the previous lifetime.
-pub fn invalidateDevice(device: ?*dx.DxDevice) void {
-    if (device == null) return;
-    pipeline_mutex.lockUncancelable(global.io());
-    defer pipeline_mutex.unlock(global.io());
-    var i: usize = 0;
-    while (i < MAX_SOURCES) : (i += 1) {
-        for (&device_handles[i]) |*slot| {
-            if (slot.device == device) {
-                if (slot.handle) |h| dx.dx_destroy_pipeline(h);
-                slot.* = .{};
-            }
-        }
-    }
 }
