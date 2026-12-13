@@ -12,6 +12,7 @@
 #include <dxgi1_2.h>
 #include <dxgi1_3.h>
 #include <dxgi1_4.h>
+#include <d3d11_4.h>
 // dcomp.h is C++-only; declare the minimal DirectComposition interfaces in C.
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -98,7 +99,24 @@ HRESULT WINAPI DCompositionCreateDevice(IDXGIDevice*, REFIID, void**);
 
 // --- Device ---
 
+// The app-wide device that every surface renders with (see
+// dx_shared_create). The immediate context is not thread-safe, so every
+// context and DXGI call made for any surface holds `lock`.
+struct DxShared {
+    ID3D11Device* device;
+    ID3D11DeviceContext* context;
+    D3D_FEATURE_LEVEL feature_level;
+    CRITICAL_SECTION lock;
+    // Pipelines compiled against the shared device, used under `lock`.
+    DxPipeline* pipelines[DX_MAX_PIPELINES];
+    // Set once when a Present reports the device removed.
+    volatile LONG removed;
+};
+
 struct DxDevice {
+    // The shared device this surface renders with, or NULL when the
+    // surface owns its device (the per-surface fallback).
+    DxShared* shared;
     ID3D11Device* device;
     ID3D11DeviceContext* context;
     IDXGISwapChain* swap_chain;
@@ -225,7 +243,122 @@ static IDXGIAdapter* dx_open_adapter(IDXGIFactory2* factory, const DxAdapter* wa
     return adapter;
 }
 
-DxDevice* dx_create(void* hwnd, const DxAdapter* want_adapter, uint32_t width, uint32_t height) {
+// Create dev->device and dev->context on the adapter `want` names.
+static HRESULT dx_create_device_on(const DxAdapter* want, UINT flags, DxDevice* dev) {
+    IDXGIFactory2* factory = NULL;
+    IDXGIAdapter* adapter = NULL;
+    if (SUCCEEDED(CreateDXGIFactory2(0, &IID_IDXGIFactory2, (void**)&factory)) && factory) {
+        adapter = dx_open_adapter(factory, want);
+    }
+    HRESULT hr = dx_create_device(adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+                                  flags, dev);
+    if (adapter) IDXGIAdapter_Release(adapter);
+    if (factory) IDXGIFactory2_Release(factory);
+    return hr;
+}
+
+// The DXGI factory that created `device`'s adapter. Swap chains are
+// created from it so they match the device. Caller releases it.
+static IDXGIFactory2* dx_device_factory(ID3D11Device* device) {
+    IDXGIDevice* dxgi_device = NULL;
+    IDXGIAdapter* adapter = NULL;
+    IDXGIFactory2* factory = NULL;
+    if (SUCCEEDED(ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void**)&dxgi_device))) {
+        if (SUCCEEDED(IDXGIDevice_GetAdapter(dxgi_device, &adapter))) {
+            IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void**)&factory);
+            IDXGIAdapter_Release(adapter);
+        }
+        IDXGIDevice_Release(dxgi_device);
+    }
+    return factory;
+}
+
+// Point `dev` at the shared device. The references are its own, so the
+// rest of the code releases them the same way in both modes.
+static void dx_borrow_shared(DxDevice* dev, DxShared* shared) {
+    dev->shared = shared;
+    dev->device = shared->device;
+    ID3D11Device_AddRef(dev->device);
+    dev->context = shared->context;
+    ID3D11DeviceContext_AddRef(dev->context);
+    dev->feature_level = shared->feature_level;
+}
+
+// Take and release the shared device's lock. No-ops for a surface that
+// owns its device. The lock is a CRITICAL_SECTION, so nesting is fine.
+static void dx_lock(DxDevice* dev) {
+    if (dev && dev->shared) EnterCriticalSection(&dev->shared->lock);
+}
+
+static void dx_unlock(DxDevice* dev) {
+    if (dev && dev->shared) LeaveCriticalSection(&dev->shared->lock);
+}
+
+void dx_surface_lock(DxDevice* dev) { dx_lock(dev); }
+void dx_surface_unlock(DxDevice* dev) { dx_unlock(dev); }
+
+bool dx_shared_disabled(void) {
+    char value[32];
+    DWORD n = GetEnvironmentVariableA("GHOSTTY_D3D11_DEVICE", value, sizeof(value));
+    return n > 0 && n < sizeof(value) && _stricmp(value, "per-surface") == 0;
+}
+
+DxShared* dx_shared_create(const DxAdapter* want_adapter) {
+    DxShared* shared = (DxShared*)calloc(1, sizeof(DxShared));
+    if (!shared) return NULL;
+
+    // No SINGLETHREADED: every surface's render thread uses this device.
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+#ifdef GHOSTTY_D3D_DEBUG
+    flags |= D3D11_CREATE_DEVICE_DEBUG;
+#endif
+    DxDevice tmp = {0};
+    HRESULT hr = dx_create_device_on(want_adapter, flags, &tmp);
+    if (FAILED(hr) || !tmp.device) {
+        char b[128];
+        sprintf(b, "D3D11: shared D3D11CreateDevice FAILED hr=0x%08X\n", (unsigned)hr);
+        OutputDebugStringA(b);
+        free(shared);
+        return NULL;
+    }
+    shared->device = tmp.device;
+    shared->context = tmp.context;
+    shared->feature_level = tmp.feature_level;
+    InitializeCriticalSection(&shared->lock);
+
+    // The runtime's own lock around context calls, on top of ours.
+    ID3D11Multithread* mt = NULL;
+    if (SUCCEEDED(ID3D11DeviceContext_QueryInterface(shared->context, &IID_ID3D11Multithread, (void**)&mt))) {
+        ID3D11Multithread_SetMultithreadProtected(mt, TRUE);
+        ID3D11Multithread_Release(mt);
+    }
+
+    char b[160];
+    sprintf(b, "D3D11: shared device created debug=%d this=%p\n",
+            dx_debug_layer_on(shared->device), (void*)shared);
+    OutputDebugStringA(b);
+    return shared;
+}
+
+void dx_shared_destroy(DxShared* shared) {
+    if (!shared) return;
+    EnterCriticalSection(&shared->lock);
+    ID3D11DeviceContext_ClearState(shared->context);
+    ID3D11DeviceContext_Flush(shared->context);
+    for (int i = 0; i < DX_MAX_PIPELINES; i++) {
+        dx_destroy_pipeline(shared->pipelines[i]);
+        shared->pipelines[i] = NULL;
+    }
+    LeaveCriticalSection(&shared->lock);
+    ID3D11DeviceContext_Release(shared->context);
+    ID3D11Device_Release(shared->device);
+    DeleteCriticalSection(&shared->lock);
+    OutputDebugStringA("D3D11: shared device destroyed\n");
+    free(shared);
+}
+
+DxDevice* dx_create(void* hwnd, const DxAdapter* want_adapter, DxShared* shared,
+                    uint32_t width, uint32_t height) {
     DxDevice* dev = (DxDevice*)calloc(1, sizeof(DxDevice));
     if (!dev) return NULL;
     dev->hwnd = (HWND)hwnd;
@@ -235,19 +368,12 @@ DxDevice* dx_create(void* hwnd, const DxAdapter* want_adapter, uint32_t width, u
     flags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
 
-    // Create device first (without swap chain)
-    HRESULT hr;
-    {
-        IDXGIFactory2* pick_factory = NULL;
-        IDXGIAdapter* pick_adapter = NULL;
-        if (SUCCEEDED(CreateDXGIFactory2(0, &IID_IDXGIFactory2, (void**)&pick_factory)) && pick_factory) {
-            pick_adapter = dx_open_adapter(pick_factory, want_adapter);
-        }
-        hr = dx_create_device(pick_adapter,
-                              pick_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
-                              flags, dev);
-        if (pick_adapter) IDXGIAdapter_Release(pick_adapter);
-        if (pick_factory) IDXGIFactory2_Release(pick_factory);
+    // Create device first (without swap chain), or use the shared one.
+    HRESULT hr = S_OK;
+    if (shared) {
+        dx_borrow_shared(dev, shared);
+    } else {
+        hr = dx_create_device_on(want_adapter, flags, dev);
     }
 
     if (FAILED(hr)) {
@@ -255,6 +381,9 @@ DxDevice* dx_create(void* hwnd, const DxAdapter* want_adapter, uint32_t width, u
         free(dev);
         return NULL;
     }
+
+    // Swap chain creation and context setup touch the immediate context.
+    dx_lock(dev);
 
     // Create swap chain for composition (not bound to HWND directly).
     // This allows DirectComposition to control visibility without crashing
@@ -298,6 +427,7 @@ DxDevice* dx_create(void* hwnd, const DxAdapter* want_adapter, uint32_t width, u
         IDXGIDevice_Release(dxgi_device);
         ID3D11DeviceContext_Release(dev->context);
         ID3D11Device_Release(dev->device);
+        dx_unlock(dev);
         free(dev);
         return NULL;
     }
@@ -311,6 +441,7 @@ DxDevice* dx_create(void* hwnd, const DxAdapter* want_adapter, uint32_t width, u
         IDXGISwapChain1_Release(swap_chain1);
         ID3D11DeviceContext_Release(dev->context);
         ID3D11Device_Release(dev->device);
+        dx_unlock(dev);
         free(dev);
         return NULL;
     }
@@ -375,12 +506,14 @@ DxDevice* dx_create(void* hwnd, const DxAdapter* want_adapter, uint32_t width, u
         }
     }
 
+    dx_unlock(dev);
+
     {
         LONG live = InterlockedIncrement(&g_device_count);
         int debug_layer = dx_debug_layer_on(dev->device);
         char b[160];
-        sprintf(b, "D3D11: device created (hwnd) live=%ld debug=%d this=%p\n",
-                live, debug_layer, (void*)dev);
+        sprintf(b, "D3D11: device created (hwnd) live=%ld debug=%d shared=%d this=%p\n",
+                live, debug_layer, dev->shared != NULL, (void*)dev);
         OutputDebugStringA(b);
     }
     return dev;
@@ -509,41 +642,49 @@ DxDevice* dx_create_from_swap_chain(void* d3d_device, void* swap_chain_ptr, uint
 // surface handle. The surface handle was created by the host C++ code and
 // already attached to the SwapChainPanel via SetSwapChainHandle.
 DxDevice* dx_create_for_composition_surface(void* surface_handle_ptr, const DxAdapter* want_adapter,
-                                            uint32_t width, uint32_t height) {
+                                            DxShared* shared, uint32_t width, uint32_t height) {
     if (!surface_handle_ptr) return NULL;
     HANDLE surface_handle = (HANDLE)surface_handle_ptr;
 
     DxDevice* dev = (DxDevice*)calloc(1, sizeof(DxDevice));
     if (!dev) return NULL;
 
-    // Open the app's adapter via a DXGI factory.
-    IDXGIFactory2* factory = NULL;
-    HRESULT hr = CreateDXGIFactory2(0, &IID_IDXGIFactory2, (void**)&factory);
-    if (FAILED(hr) || !factory) {
-        OutputDebugStringA("D3D11: CreateDXGIFactory2 FAILED\n");
-        free(dev);
-        return NULL;
-    }
-    IDXGIAdapter* adapter = dx_open_adapter(factory, want_adapter);
-
     // BGRA_SUPPORT is required so the swap chain can present BGRA8 to the
     // composition surface. SINGLETHREADED matches Windows Terminal AtlasEngine.
     // Tested removing it — did not fix (nor make worse) the NVIDIA `rep movsb`
     // AV in nvwgf2umx.dll, so the cross-thread teardown hypothesis was wrong.
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT
-               | D3D11_CREATE_DEVICE_SINGLETHREADED;
+    // The shared device is created without it (dx_shared_create).
+    HRESULT hr = S_OK;
+    if (shared) {
+        dx_borrow_shared(dev, shared);
+    } else {
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                   | D3D11_CREATE_DEVICE_SINGLETHREADED;
 #ifdef GHOSTTY_D3D_DEBUG
-    flags |= D3D11_CREATE_DEVICE_DEBUG;
+        flags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
-    hr = dx_create_device(adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
-                          flags, dev);
+        hr = dx_create_device_on(want_adapter, flags, dev);
+    }
     if (FAILED(hr) || !dev->device) {
         OutputDebugStringA("D3D11: D3D11CreateDevice FAILED (composition surface)\n");
-        if (adapter) IDXGIAdapter_Release(adapter);
-        IDXGIFactory2_Release(factory);
         free(dev);
         return NULL;
     }
+
+    // Create the swap chain from the factory that owns the device's
+    // adapter.
+    IDXGIFactory2* factory = dx_device_factory(dev->device);
+    IDXGIAdapter* adapter = NULL;
+    if (!factory) {
+        OutputDebugStringA("D3D11: no DXGI factory for the device (composition surface)\n");
+        ID3D11DeviceContext_Release(dev->context);
+        ID3D11Device_Release(dev->device);
+        free(dev);
+        return NULL;
+    }
+
+    // Swap chain creation and context setup touch the immediate context.
+    dx_lock(dev);
 
     // Build the swap chain matching WT AtlasEngine exactly, except for the
     // pixel format: R16G16B16A16_FLOAT, which DWM treats as scRGB by
@@ -595,6 +736,7 @@ DxDevice* dx_create_for_composition_surface(void* surface_handle_ptr, const DxAd
         OutputDebugStringA("D3D11: QueryInterface IDXGIFactoryMedia FAILED\n");
         ID3D11DeviceContext_Release(dev->context);
         ID3D11Device_Release(dev->device);
+        dx_unlock(dev);
         free(dev);
         return NULL;
     }
@@ -609,6 +751,7 @@ DxDevice* dx_create_for_composition_surface(void* surface_handle_ptr, const DxAd
         OutputDebugStringA(buf);
         ID3D11DeviceContext_Release(dev->context);
         ID3D11Device_Release(dev->device);
+        dx_unlock(dev);
         free(dev);
         return NULL;
     }
@@ -665,12 +808,14 @@ DxDevice* dx_create_for_composition_surface(void* surface_handle_ptr, const DxAd
         ID3D11DeviceContext_PSSetSamplers(dev->context, 0, 1, &dev->default_sampler);
     }
 
+    dx_unlock(dev);
+
     {
         LONG live = InterlockedIncrement(&g_device_count);
         int debug_layer = dx_debug_layer_on(dev->device);
         char b[160];
-        sprintf(b, "D3D11: device created (composition surface) live=%ld debug=%d this=%p\n",
-                live, debug_layer, (void*)dev);
+        sprintf(b, "D3D11: device created (composition surface) live=%ld debug=%d shared=%d this=%p\n",
+                live, debug_layer, dev->shared != NULL, (void*)dev);
         OutputDebugStringA(b);
     }
     return dev;
@@ -686,6 +831,8 @@ void dx_destroy(DxDevice* dev) {
         OutputDebugStringA(b);
     }
     uintptr_t dev_id = (uintptr_t)dev;
+    // Steps 1-3 use the immediate context.
+    dx_lock(dev);
     LARGE_INTEGER t_start;
     QueryPerformanceCounter(&t_start);
     double t_swap_chain = 0;
@@ -726,8 +873,10 @@ void dx_destroy(DxDevice* dev) {
     }
     double t_flush = dx_ms_since(t_start);
 
+    dx_unlock(dev);
+
     // Step 4: release the rest. The pipelines were unbound by the
-    // ClearState above.
+    // ClearState above. Pipelines on the shared device stay with it.
     for (int i = 0; i < DX_MAX_PIPELINES; i++) {
         dx_destroy_pipeline(dev->pipelines[i]);
         dev->pipelines[i] = NULL;
@@ -784,9 +933,24 @@ void dx_resize(DxDevice* dev, uint32_t width, uint32_t height) {
     }
 }
 
-void dx_present(DxDevice* dev, bool vsync) {
-    if (!dev || !dev->swap_chain) return;
+// Log a removed device once. With the shared device every surface fails
+// at the same time, so it is reported once for all of them.
+static void dx_report_removed(DxDevice* dev, HRESULT hr) {
+    HRESULT reason = ID3D11Device_GetDeviceRemovedReason(dev->device);
+    char b[256];
+    if (dev->shared) {
+        if (InterlockedCompareExchange(&dev->shared->removed, 1, 0) != 0) return;
+        sprintf(b, "D3D11: shared device removed hr=0x%08X reason=0x%08X; every surface stops "
+                   "drawing until ghostty restarts (recovery is not implemented)\n",
+                (unsigned)hr, (unsigned)reason);
+    } else {
+        sprintf(b, "D3D11: device removed hr=0x%08X reason=0x%08X this=%p\n",
+                (unsigned)hr, (unsigned)reason, (void*)dev);
+    }
+    OutputDebugStringA(b);
+}
 
+static HRESULT dx_present_once(DxDevice* dev, bool vsync, UINT flags) {
     present_count++;
 
 #ifdef GHOSTTY_D3D_DEBUG
@@ -802,31 +966,67 @@ void dx_present(DxDevice* dev, bool vsync) {
     }
 #endif
 
+    HRESULT hr = E_FAIL;
     __try {
-        HRESULT hr = IDXGISwapChain_Present(dev->swap_chain, vsync ? 1 : 0, 0);
-        if (SUCCEEDED(hr)) {
-            // Mark that the waitable will be signaled by this Present.
-            dev->wait_for_presentation = true;
-        }
-        if (FAILED(hr)) {
-#ifdef GHOSTTY_D3D_DEBUG
-            char buf[128];
-            sprintf(buf, "D3D11: Present #%d failed: hr=0x%08X\n", present_count, (unsigned)hr);
-            OutputDebugStringA(buf);
-#endif
-            if (hr == DXGI_ERROR_DEVICE_REMOVED) {
-                HRESULT reason = ID3D11Device_GetDeviceRemovedReason(dev->device);
-                char buf2[128];
-                sprintf(buf2, "D3D11: Device removed reason: 0x%08X\n", (unsigned)reason);
-                OutputDebugStringA(buf2);
-            }
-        }
+        hr = IDXGISwapChain_Present(dev->swap_chain, vsync ? 1 : 0, flags);
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         char buf[128];
         sprintf(buf, "D3D11: CRASH in Present #%d! Exception code: 0x%08lX\n",
             present_count, GetExceptionCode());
         OutputDebugStringA(buf);
+        return E_FAIL;
     }
+    if (SUCCEEDED(hr)) {
+        // Mark that the waitable will be signaled by this Present.
+        dev->wait_for_presentation = true;
+    } else if (hr != DXGI_ERROR_WAS_STILL_DRAWING) {
+#ifdef GHOSTTY_D3D_DEBUG
+        char buf[128];
+        sprintf(buf, "D3D11: Present #%d failed: hr=0x%08X\n", present_count, (unsigned)hr);
+        OutputDebugStringA(buf);
+#endif
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            dx_report_removed(dev, hr);
+        }
+    }
+    return hr;
+}
+
+void dx_frame_begin(DxDevice* dev) {
+    if (!dev) return;
+    dx_lock(dev);
+    // Another surface's frame (or our own ClearState) reset the context,
+    // so restore the state this surface's draws rely on.
+    if (dev->shared && dev->rasterizer_state) {
+        ID3D11DeviceContext_RSSetState(dev->context, dev->rasterizer_state);
+    }
+}
+
+void dx_frame_end(DxDevice* dev, bool present, bool vsync) {
+    if (!dev) return;
+    if (present && dev->swap_chain) {
+        // On the shared device, Present must not sleep while holding the
+        // lock: DO_NOT_WAIT returns WAS_STILL_DRAWING instead, and we
+        // retry with the lock released so other surfaces can draw.
+        // Waiting on the frame latency waitable before the frame (outside
+        // the lock) is what normally keeps this from happening.
+        UINT flags = dev->shared ? DXGI_PRESENT_DO_NOT_WAIT : 0;
+        HRESULT hr = dx_present_once(dev, vsync, flags);
+        for (int tries = 0; hr == DXGI_ERROR_WAS_STILL_DRAWING && tries < 250; tries++) {
+            dx_unlock(dev);
+            if (tries < 16) SwitchToThread(); else Sleep(1);
+            dx_lock(dev);
+            hr = dx_present_once(dev, vsync, flags);
+        }
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+            OutputDebugStringA("D3D11: Present still busy after retries, dropping the frame\n");
+        }
+    }
+    // Leave nothing of this surface bound on the shared context: the next
+    // surface to lock it must not keep our resources alive or draw with
+    // our state.
+    if (dev->shared) ID3D11DeviceContext_ClearState(dev->context);
+    dx_unlock(dev);
 }
 
 void* dx_get_swap_chain(DxDevice* dev) {
@@ -1168,17 +1368,24 @@ void dx_bind_pipeline(DxDevice* dev, DxPipeline* pipe) {
     }
 }
 
+// The pipeline slots for `dev`: the shared device's (used under its
+// lock, inside a frame) or the surface's own.
+static DxPipeline** dx_pipeline_slots(DxDevice* dev) {
+    return dev->shared ? dev->shared->pipelines : dev->pipelines;
+}
+
 DxPipeline* dx_cached_pipeline(DxDevice* dev, uint32_t id) {
     if (!dev || id >= DX_MAX_PIPELINES) return NULL;
-    return dev->pipelines[id];
+    return dx_pipeline_slots(dev)[id];
 }
 
 void dx_cache_pipeline(DxDevice* dev, uint32_t id, DxPipeline* pipe) {
     if (!dev || id >= DX_MAX_PIPELINES) return;
-    if (dev->pipelines[id] && dev->pipelines[id] != pipe) {
-        dx_destroy_pipeline(dev->pipelines[id]);
+    DxPipeline** slots = dx_pipeline_slots(dev);
+    if (slots[id] && slots[id] != pipe) {
+        dx_destroy_pipeline(slots[id]);
     }
-    dev->pipelines[id] = pipe;
+    slots[id] = pipe;
 }
 
 // --- Render Target ---

@@ -26,10 +26,22 @@ typedef struct DxAdapter {
 // enumerates. Returns false when DXGI reports no adapter.
 bool dx_query_default_adapter(DxAdapter* out);
 
-// Device creation. `adapter` picks the adapter to create the device on;
-// NULL, or an adapter that is gone (driver update, unplugged eGPU),
-// falls back to the default adapter.
-DxDevice* dx_create(void* hwnd, const DxAdapter* adapter, uint32_t width, uint32_t height);
+// The app-wide D3D11 device shared by every surface. It is created
+// without SINGLETHREADED and with multithread protection, and it owns
+// the lock that every immediate-context and DXGI call takes. Returns NULL
+// on failure; callers then fall back to per-surface devices.
+typedef struct DxShared DxShared;
+DxShared* dx_shared_create(const DxAdapter* adapter);
+// Call only after every surface created on it is destroyed.
+void dx_shared_destroy(DxShared* shared);
+// True when GHOSTTY_D3D11_DEVICE=per-surface asks for the fallback.
+bool dx_shared_disabled(void);
+
+// Per-surface creation. With `shared` the surface renders with the shared
+// device; with NULL it creates its own device on `adapter` (NULL, or an
+// adapter that is gone, falls back to the default adapter).
+DxDevice* dx_create(void* hwnd, const DxAdapter* adapter, DxShared* shared,
+                    uint32_t width, uint32_t height);
 // Create device from externally-owned swap chain (for SwapChainPanel).
 // The device/swap_chain are borrowed — caller retains ownership.
 DxDevice* dx_create_from_swap_chain(void* d3d_device, void* swap_chain, uint32_t width, uint32_t height);
@@ -41,7 +53,7 @@ DxDevice* dx_create_from_swap_chain(void* d3d_device, void* swap_chain, uint32_t
 // ISwapChainPanelNative2::SetSwapChainHandle on the UI thread.
 // Surface handle ownership: the caller still owns it; we don't CloseHandle.
 DxDevice* dx_create_for_composition_surface(void* surface_handle, const DxAdapter* adapter,
-                                            uint32_t width, uint32_t height);
+                                            DxShared* shared, uint32_t width, uint32_t height);
 // Destroy the device, its swap chain and every pipeline cached on it.
 // Call it on the render thread that created the device, after the
 // renderer has released its buffers and textures.
@@ -49,7 +61,16 @@ void dx_destroy(DxDevice* dev);
 
 // Swap chain
 void dx_resize(DxDevice* dev, uint32_t width, uint32_t height);
-void dx_present(DxDevice* dev, bool vsync);
+// Bracket one frame. dx_frame_begin takes the shared device's lock (wait
+// on the frame latency waitable before it, not inside); every context
+// call of the frame happens between the two. dx_frame_end presents when
+// `present` is set, clears the context state and releases the lock.
+void dx_frame_begin(DxDevice* dev);
+// Take the shared device's lock outside a frame, around a callback that
+// makes DXGI calls on the surface's swap chain. No-op without sharing.
+void dx_surface_lock(DxDevice* dev);
+void dx_surface_unlock(DxDevice* dev);
+void dx_frame_end(DxDevice* dev, bool present, bool vsync);
 // Returns the IDXGISwapChain1* for SwapChainPanel integration.
 // Caller must NOT release — ownership stays with DxDevice.
 void* dx_get_swap_chain(DxDevice* dev);

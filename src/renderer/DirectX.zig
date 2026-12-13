@@ -123,7 +123,7 @@ const Presentation = struct {
     window_size: std.atomic.Value(u64) = .init(0),
 
     /// "First present completed" callback. Fired exactly once:
-    /// either after the renderer's first real `dx_present`
+    /// either after the renderer's first real present
     /// (drawFrameEnd), or from `DirectX.deinit` if no frame was ever
     /// presented (e.g. a surface that was created and destroyed too
     /// fast). The "first present" semantic lets the host defer making
@@ -255,11 +255,11 @@ pub fn threadEnter(self: *const DirectX, surface: *apprt.Surface) !void {
     //  3. hwnd only: ghostty creates its own DComp visual (standalone mode).
     const used_composition_surface = platform.composition_surface_handle != null;
     const dev = if (used_composition_surface)
-        dx.dx_create_for_composition_surface(platform.composition_surface_handle, self.device.adapterPtr(), w, h)
+        dx.dx_create_for_composition_surface(platform.composition_surface_handle, self.device.adapterPtr(), self.device.shared, w, h)
     else if (platform.d3d_device != null and platform.swap_chain != null)
         dx.dx_create_from_swap_chain(platform.d3d_device, platform.swap_chain, w, h)
     else
-        dx.dx_create(hwnd, self.device.adapterPtr(), w, h);
+        dx.dx_create(hwnd, self.device.adapterPtr(), self.device.shared, w, h);
     if (dev == null) return;
     self.presentation.device = dev;
 
@@ -303,23 +303,30 @@ fn fireSwapChainChanged(self: *const DirectX) void {
     const cb = self.presentation.swap_chain_changed_cb orelse return;
     const dev = self.presentation.device orelse return;
     const sc = dx.dx_get_swap_chain(dev) orelse return;
+
+    // The host calls DXGI on the swap chain (SetMatrixTransform) from
+    // this callback, so it runs under the shared device's lock.
+    dx.dx_surface_lock(dev);
+    defer dx.dx_surface_unlock(dev);
     cb(sc, self.presentation.swap_chain_changed_userdata);
 }
 
-/// Destroy the D3D11 device on the render thread that created it.
+/// Destroy this surface's part of the device on its render thread.
 ///
 /// `generic.Renderer.threadExit` has already released the swap chain
 /// frames (buffers, textures, render targets) and the shaders on this
-/// thread before calling us, so the device is the last GPU object
-/// left. Destroying it here keeps every call on the
-/// D3D11_CREATE_DEVICE_SINGLETHREADED device on one thread, and keeps
-/// dx_destroy's wait for the GPU to drain off the main thread.
+/// thread before calling us. With the shared device, dx_destroy releases
+/// only the surface's swap chain and views (under the shared lock); the
+/// device itself stays with `Device`. With a per-surface device it
+/// destroys the device too, on the thread that created it, which keeps
+/// every call on the D3D11_CREATE_DEVICE_SINGLETHREADED device on one
+/// thread.
 pub fn threadExit(self: *const DirectX) void {
     if (comptime builtin.os.tag != .windows) return;
     const dev = self.presentation.device orelse return;
     self.presentation.device = null;
 
-    // dx_destroy also frees the pipelines compiled against the device.
+    // dx_destroy also frees the pipelines of a per-surface device.
     dx.dx_destroy(dev);
 }
 
@@ -346,6 +353,12 @@ pub fn drawFrameStart(self: *DirectX) void {
     // Wait for DXGI to be ready for the next frame. Throttles CPU based
     // on GPU/composition pace. No-op for swap chains without waitable.
     dx.dx_wait_frame_latency(dev);
+
+    // Every context call of the frame, up to the Present in drawFrameEnd,
+    // happens under the shared device's lock. The wait above stays
+    // outside it so one surface waiting for its display never blocks the
+    // others. generic.Renderer always pairs this with drawFrameEnd.
+    dx.dx_frame_begin(dev);
     var w: u32 = 0;
     var h: u32 = 0;
     dx.dx_get_backbuffer_size(dev, &w, &h);
@@ -364,12 +377,15 @@ pub fn drawFrameEnd(self: *DirectX) void {
     // backbuffer holds only drawFrameStart's opaque-black clear;
     // presenting it would flash. Flip-model DWM keeps showing the last
     // presented frame, so skipping is correct.
-    if (!self.presentation.frame_drawn) return;
+    const drawn = self.presentation.frame_drawn;
     self.presentation.frame_drawn = false;
 
     // VSync to match SwapChainPanel/DComp composition cadence.
     // With FRAME_LATENCY_WAITABLE_OBJECT, vsync prevents tearing/flicker.
-    dx.dx_present(dev, true);
+    // This also ends the frame that drawFrameStart began, so it runs
+    // even when nothing is presented.
+    dx.dx_frame_end(dev, drawn, true);
+    if (!drawn) return;
 
     // First-present notification. The swap chain back buffer is undefined
     // memory until something is presented, so we wait until here — after

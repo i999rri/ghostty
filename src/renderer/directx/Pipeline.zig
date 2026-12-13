@@ -47,8 +47,9 @@ var next_id: u8 = 1;
 //
 // `sources`, `next_id` and `blob_cache` are shared by every renderer
 // thread (one per surface), so all access to them must hold
-// `pipeline_mutex`. The per-device cache needs no lock because only the
-// device's own render thread touches it.
+// `pipeline_mutex`. The per-device cache needs no lock of its own: a
+// surface's own device is only used by its render thread, and the shared
+// device's cache is only used inside a frame, under the shared lock.
 
 comptime {
     if (MAX_SOURCES != dx.DX_MAX_PIPELINES) @compileError("MAX_SOURCES must match DX_MAX_PIPELINES");
